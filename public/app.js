@@ -1029,7 +1029,8 @@
       if (g.items === mine && qr) {
         var q = el('div', 'aqr');
         var qq = el('div', 'qr'); qq.innerHTML = qr; q.appendChild(qq);
-        var qt = el('div', 'qrtext'); qt.textContent = 'Scan to add photos to “' + (mine[0] ? mine[0].name : 'this frame') + '”'; q.appendChild(qt);
+        var qt = el('div', 'qrtext'); qt.appendChild(document.createTextNode('Scan to add photos to'));
+        var qb = el('b'); qb.textContent = mine[0] ? mine[0].name : 'this frame'; qt.appendChild(qb); q.appendChild(qt);
         list.appendChild(q);
       }
     });

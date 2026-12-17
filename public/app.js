@@ -1,12 +1,14 @@
 /* Photo frame viewer: an offline-first slideshow for one Immich album.
  *
- * - Every photo (and Live Photo clip, if enabled) is stored in the Cache API. The slideshow only ever
- *   reads from that cache, so it keeps running with no network.
- * - Every 15 minutes (and on Refresh) it asks the server for the album listing, downloads what's new
- *   or changed, and drops what was removed.
+ * - Every 15 minutes (and on Refresh) it fetches the album's listing (metadata only).
+ * - Photos are downloaded progressively: the next AHEAD photos in play order are kept ready in the
+ *   Cache API, topped up as the slideshow advances. Everything downloaded stays cached, so over time
+ *   the frame builds a full offline copy; with no network it plays whatever it has.
+ * - Live Photo clips (iPhone clips are HEVC) are only used when the browser can play HEVC; otherwise
+ *   the Live Photos setting is switched off automatically.
  * - "Remove" takes the photo out of the album on the server. Offline removals are queued.
  * - It shows one album at a time: the frame's own upload album by default, or any album the owner
- *   can see. Switching albums clears the photo cache and downloads the new album from scratch.
+ *   can see. Switching albums clears the photo cache.
  *
  * Written for Firefox 68 and Android System WebView 106: ES2017, no optional chaining / nullish
  * coalescing / class fields.
@@ -14,8 +16,9 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
   var PHOTO_CACHE = 'frame-photos-v1';
+  var AHEAD = 10;   // photos kept downloaded ahead of the slideshow
   var SYNC_EVERY_MS = 15 * 60 * 1000;
   var PING_EVERY_MS = 60 * 1000;
   var FADE_MS = 1600;
@@ -29,6 +32,14 @@
   function $(s) { return document.querySelector(s); }
   function el(tag, cls) { var e = document.createElement(tag); if (cls) e.className = cls; return e; }
   function sleepMs(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  // Live Photo clips from iPhones are HEVC. Browsers that can't decode it (e.g. Android WebView 106)
+  // would "play" them as audio only, so Live Photos are off there.
+  var hevcOk = (function () {
+    try {
+      var v = document.createElement('video');
+      return !!(v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') || v.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"'));
+    } catch (e) { return false; }
+  })();
   function shuffle(a) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
 
   // ---------- persistent state ----------
@@ -37,9 +48,15 @@
     set: function (k, v) { try { localStorage.setItem('frame.' + k, JSON.stringify(v)); } catch (e) { /* full or blocked */ } }
   };
 
-  var defaults = { live: true, sound: false, motion: true, collage: true, interval: 30 };
+  var defaults = { live: true, sound: false, motion: true, collage: true, interval: 30, endMode: 'repeat' };
+  var END_MODES = [['repeat', 'Repeat'], ['next', 'Next album'], ['random', 'Random album']];
   var settings = Object.assign({}, defaults, store.get('settings', {}));
   function saveSettings() { store.set('settings', settings); }
+  function liveOn() { return settings.live && hevcOk; }
+
+  // Inside an Android WebView (e.g. the ImmichFrame app) a page reload is a navigation, which the
+  // host app may hand to the browser; there the viewer swaps in new code without navigating.
+  var inWebView = /; wv\)/.test(navigator.userAgent) || /[?&]authsecret=/.test(location.search);
 
   var key = null;
   (function readKey() {
@@ -59,7 +76,10 @@
   function aq(path) { return albumId ? path + (path.indexOf('?') < 0 ? '?' : '&') + 'album=' + albumId : path; }
   // The saved library belongs to one album; if it's for another, start clean.
   if (store.get('libAlbum', null) !== albumId) { store.set('lib', []); store.set('libAlbum', albumId); }
-  var lib = store.get('lib', []);          // [{id, v, date, city, state, country, live, a, hasLive}]
+  // The album listing: [{id, v, date, city, state, country, live, w, h,
+  //   c: preview cached, a: aspect ratio (once cached), hasLive: clip cached, bad: undecodable}]
+  var lib = store.get('lib', []);
+  lib.forEach(function (m) { if (m.c === undefined) m.c = true; });   // pre-progressive versions cached everything
   var libById = {};
   function reindex() { libById = {}; lib.forEach(function (m) { libById[m.id] = m; }); }
   reindex();
@@ -72,6 +92,7 @@
   // ---------- network ----------
   var online = true;
   function setOnline(v) {
+    if (dead) return;
     online = v;
     $('#offline').hidden = v;
   }
@@ -81,6 +102,7 @@
     var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, opts.timeout || 20000) : null;
     var init = { method: opts.method || 'GET', headers: { Authorization: 'Bearer ' + key }, cache: 'no-store' };
+    if (opts.body !== undefined) { init.body = JSON.stringify(opts.body); init.headers['Content-Type'] = 'application/json'; }
     if (ctrl) init.signal = ctrl.signal;
     return fetch(API + path, init).then(function (r) {
       if (timer) clearTimeout(timer);
@@ -107,27 +129,36 @@
     });
   }
   function dropBlobs(id) {
-    return photoCache().then(function (c) { return Promise.all([c.delete(ck('preview', id)), c.delete(ck('live', id))]); });
+    return photoCache().then(function (c) { return Promise.all([c.delete(ck('preview', id)), c.delete(ck('thumb', id)), c.delete(ck('live', id))]); });
   }
 
-  function aspectOf(blob) {
+  // Decode a downloaded photo once: its aspect ratio, plus a small JPEG thumbnail made in the
+  // browser so the gallery doesn't have to decode dozens of full-size photos on a slow frame.
+  var THUMB = 480;
+  function analyze(blob) {
     return new Promise(function (resolve) {
       var url = URL.createObjectURL(blob);
       var img = new Image();
-      img.onload = function () { var a = img.naturalWidth / img.naturalHeight; URL.revokeObjectURL(url); resolve(a || 1.5); };
+      img.onload = function () {
+        var w = img.naturalWidth, h = img.naturalHeight, a = w / h || 1.5;
+        var done = function (t) { URL.revokeObjectURL(url); resolve({ a: a, thumb: t }); };
+        try {
+          var k = Math.min(1, THUMB / Math.max(w, h));
+          var c = document.createElement('canvas');
+          c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
+          var g = c.getContext('2d');
+          g.imageSmoothingQuality = 'high';
+          g.drawImage(img, 0, 0, c.width, c.height);
+          c.toBlob(function (t) { done(t); }, 'image/jpeg', 0.75);
+        } catch (e) { done(null); }
+      };
       img.onerror = function () { URL.revokeObjectURL(url); resolve(null); };
       img.src = url;
     });
   }
 
-  function addLocal(m) {
-    if (libById[m.id]) return;
-    lib.push(m); libById[m.id] = m; saveLib();
-    bagAdd(m.id);
-    updateEmpty();
-    // After an album switch the old album's last photo stays up until the first new one is ready.
-    if ((!currentSlide || switching) && !galleryOpen) { switching = false; next(); }
-  }
+  function cachedCount() { var n = 0; for (var i = 0; i < lib.length; i++) if (lib[i].c) n++; return n; }
+  function isCached(id) { var m = libById[id]; return !!(m && m.c); }
 
   function dropLocal(id) {
     var i = -1;
@@ -137,16 +168,50 @@
     return dropBlobs(id);
   }
 
-  async function downloadOne(item) {
-    var r = await api(aq('asset/' + item.id + '/preview'), { timeout: 120000 });
-    if (!r.ok) throw new Error('preview ' + r.status);
-    var blob = await r.blob();
-    var a = await aspectOf(blob);
-    if (a === null) throw new Error('undecodable image ' + item.id);
-    await putBlob('preview', item.id, blob, 'image/jpeg');
-    var m = Object.assign({}, item, { a: a, hasLive: false });
-    if (item.live && settings.live) m.hasLive = await downloadLive(item.id);
-    return m;
+  function needsWork(id) {
+    var m = libById[id];
+    return !!m && !m.bad && (!m.c || (liveOn() && !!m.live && !m.hasLive && !m.noLive));
+  }
+
+  // Download one photo (and its Live clip) into the cache. Resolves true when it's ready to show.
+  var inflight = {};
+  function ensureCached(id) {
+    var m = libById[id];
+    if (!m) return Promise.resolve(false);
+    if (!needsWork(id)) return Promise.resolve(m.c);
+    if (inflight[id]) return inflight[id];
+    var p = (async function () {
+      if (!m.c) {
+        var r = await api(aq('asset/' + id + '/preview'), { timeout: 120000 });
+        setOnline(true);
+        if (r.status === 404) { if (libById[id] === m) await dropLocal(id); return false; }   // left the album
+        if (!r.ok) throw new Error('preview ' + r.status);
+        var blob = await r.blob();
+        var info = await analyze(blob);
+        if (!info) { m.bad = true; saveLib(); return false; }
+        if (libById[id] !== m) return false;              // removed, or album switched, meanwhile
+        await putBlob('preview', id, blob, 'image/jpeg');
+        if (info.thumb) await putBlob('thumb', id, info.thumb, 'image/jpeg');
+        m.a = info.a; m.c = true; saveLib();
+      }
+      if (liveOn() && m.live && !m.hasLive && !m.noLive) {
+        m.hasLive = await downloadLive(id);
+        if (!m.hasLive) m.noLive = true;                  // don't retry a clip the server can't give us
+        saveLib();
+      }
+      return true;
+    })().then(function (v) { delete inflight[id]; return v; }, function (e) {
+      delete inflight[id];
+      if (e.offline) setOnline(false);
+      else {
+        // Refused by the server (not a network problem): skip it until the next sync retries it.
+        console.warn('download', id, e);
+        if (libById[id] && !libById[id].c) { libById[id].bad = true; saveLib(); }
+      }
+      return isCached(id);
+    });
+    inflight[id] = p;
+    return p;
   }
 
   async function downloadLive(id) {
@@ -161,15 +226,40 @@
     }
   }
 
+  // Keep the next AHEAD photos in play order downloaded, one at a time.
+  var prefetching = false;
+  async function prefetch() {
+    if (prefetching || !key || dead) return;
+    prefetching = true;
+    try {
+      for (;;) {
+        var todo = upcoming(AHEAD).filter(needsWork);
+        if (!todo.length) break;
+        if (!currentSlide && !cachedCount()) status('Loading photos…');
+        var ok = await ensureCached(todo[0]);
+        if (!ok && !online) break;                        // offline: try again when we're back
+        if (ok && (stalled || !currentSlide) && !galleryOpen && !albumsOpen) next();
+        updateEmpty();
+      }
+    } finally {
+      prefetching = false;
+      if (currentSlide || cachedCount() || online) status('');
+      else status('Waiting for the internet…');
+    }
+  }
+
   // ---------- sync ----------
   var syncing = false;
 
-  // Returns the number of removals the server refused (e.g. a view-only shared album).
+  // Returns the number of removals/deletes the server refused (view-only album, someone else's photo).
   async function flushPending() {
     var todo = pending.slice(), refused = 0;
     for (var i = 0; i < todo.length; i++) {
       var p = todo[i];
-      var path = 'asset/' + p.id + (p.album ? '?album=' + p.album : '');
+      var q = [];
+      if (p.album) q.push('album=' + p.album);
+      if (p.del) q.push('delete=1');
+      var path = 'asset/' + p.id + (q.length ? '?' + q.join('&') : '');
       var r = await api(path, { method: 'DELETE' });
       // Anything but a network failure is final: done, already gone, or not allowed.
       pending = pending.filter(function (x) { return x !== p; });
@@ -180,6 +270,7 @@
   }
 
   async function sync(manual) {
+    if (dead) return;
     if (syncing || !key) { if (manual && syncing) toast('Already checking…'); return; }
     syncing = true;
     var added = 0, removed = 0;
@@ -197,6 +288,7 @@
       }
       if (!r.ok) throw new Error('assets ' + r.status);
       var d = await r.json();
+      checkAppVersion(d.ver, manual);
       if (d.name && d.name !== frameName) { frameName = d.name; store.set('name', frameName); }
       if (d.album && d.album.name && d.album.name !== albumName) { albumName = d.album.name; store.set('albumName', albumName); }
       if (d.album && d.album.isDefault) {
@@ -212,36 +304,25 @@
       var rById = {};
       remote.forEach(function (i) { rById[i.id] = i; });
 
-      // Removed from the album, or the photo itself changed (edited / rotated): drop it.
+      // Gone from the album: forget it. Changed (edited / rotated): re-download when it comes up.
+      var firstLoad = !lib.length;
       var locals = lib.slice();
       for (var i = 0; i < locals.length; i++) {
         var m = locals[i], rm = rById[m.id];
-        if (!rm || rm.v !== m.v) { await dropLocal(m.id); if (!rm) removed++; }
-        else { m.date = rm.date; m.city = rm.city; m.state = rm.state; m.country = rm.country; m.live = rm.live; }
+        if (!rm) { await dropLocal(m.id); removed++; continue; }
+        m.bad = false;                                    // give failed downloads another try
+        if (rm.v !== m.v) { await dropBlobs(m.id); m.c = false; m.hasLive = false; m.bad = false; m.noLive = false; }
+        m.v = rm.v; m.date = rm.date; m.city = rm.city; m.state = rm.state; m.country = rm.country;
+        if (m.live !== rm.live) { m.live = rm.live; m.hasLive = false; m.noLive = false; }
+        m.w = rm.w; m.h = rm.h; m.fav = rm.fav;
       }
-      saveLib();
+      // New photos join the catalog; after the first load they're next in line, so uploads show up soon.
+      var fresh = remote.filter(function (x) { return !libById[x.id]; });
+      fresh.forEach(function (x) { var n = Object.assign({}, x, { c: false }); lib.push(n); libById[n.id] = n; });
+      if (!firstLoad) { added = fresh.length; shuffle(fresh.map(function (x) { return x.id; })).forEach(function (id) { bag.push(id); }); }
 
-      var todo = remote.filter(function (x) { return !libById[x.id]; });
-      var total = todo.length, done = 0;
-      var worker = async function () {
-        while (todo.length) {
-          var it = todo.shift();
-          try { addLocal(await downloadOne(it)); added++; }
-          catch (e) { if (e.offline) throw e; console.warn('download failed', it.id, e); }
-          done++;
-          status('Downloading ' + done + ' of ' + total);
-        }
-      };
-      if (total) { status('Downloading 0 of ' + total); await Promise.all([worker(), worker()]); }
-
-      // Live Photo clips: fetch any missing ones, or clear them all when the setting is off.
-      if (settings.live) {
-        var needLive = lib.filter(function (x) { return x.live && !x.hasLive; });
-        for (var j = 0; j < needLive.length; j++) {
-          status('Live Photos ' + (j + 1) + ' of ' + needLive.length);
-          needLive[j].hasLive = await downloadLive(needLive[j].id);
-        }
-      } else {
+      // Live Photos off (or unplayable here): free the space their clips take.
+      if (!liveOn()) {
         var c = await photoCache();
         for (var k = 0; k < lib.length; k++) if (lib[k].hasLive) { await c.delete(ck('live', lib[k].id)); lib[k].hasLive = false; }
       }
@@ -250,6 +331,7 @@
       lastSync = Date.now(); store.set('lastSync', lastSync);
       if (manual) toast(added || removed ? summary(added, removed) : 'Up to date · ' + lib.length + ' photos');
       else if (added) toast(summary(added, removed));
+      setTimeout(prefetch, 0);
     } catch (e) {
       if (e.auth) { showLogin(); }
       else if (e.offline) { setOnline(false); if (manual) toast('Can’t reach the server · showing saved photos'); }
@@ -263,9 +345,47 @@
         if (!lib.length && currentEl) { disposeSlide(currentEl); currentEl = null; currentSlide = null; }
       }
       updateEmpty();
-      if (!currentSlide && lib.length && !galleryOpen) next();
+      if ((!currentSlide || stalled) && cachedCount() && !galleryOpen) next();
     }
   }
+  // ---------- self-update ----------
+  // The server reports a fingerprint of the viewer's files. When it changes, reload at a quiet
+  // moment (next slide change with nothing open), or right away after a manual Refresh.
+  var bootApp = null, updatePending = false;
+  function checkAppVersion(v, manual) {
+    if (!v) return;
+    if (!bootApp) { bootApp = v; return; }
+    if (v === bootApp) return;
+    updatePending = true;
+    if (manual) { toast('Updating the viewer…'); reloadWhenIdle(30); }
+  }
+  function calm() {
+    return !controlsOpen && !galleryOpen && !albumsOpen && !sleeping && $('#confirm').hidden && $('#login').hidden;
+  }
+  function idle() { return !syncing && !prefetching && !favBusy && !Object.keys(inflight).length; }
+  function reloadWhenIdle(tries) {
+    if (idle()) reloadApp();
+    else if (tries > 0) setTimeout(function () { reloadWhenIdle(tries - 1); }, 1000);
+  }
+  var dead = false, intervals = [];
+  function reloadApp() {
+    if (dead) return;
+    if (!inWebView) { try { location.reload(); } catch (e) { /* ignore */ } return; }
+    // Fetch the new page and replace this document in place: no navigation, same URL.
+    fetch(ROOT + 'index.html', { cache: 'no-store' }).then(function (r) { return r.ok ? r.text() : null; }).then(function (html) {
+      if (!html || html.indexOf('app.js') < 0 || dead || !idle()) return;
+      dead = true;
+      clearTimeout(timer); clearTimeout(hideTimer);
+      intervals.forEach(function (i) { clearInterval(i); });
+      if (io) io.disconnect();
+      if (aio) aio.disconnect();
+      keepAwake(false);
+      var v = document.querySelectorAll('video');
+      for (var k = 0; k < v.length; k++) { try { v[k].pause(); } catch (e) { /* ignore */ } }
+      document.open(); document.write(html); document.close();
+    }).catch(function () { /* offline: try again on a later sync */ });
+  }
+
   function summary(a, r) {
     var p = [];
     if (a) p.push(a + ' new photo' + (a === 1 ? '' : 's'));
@@ -288,20 +408,38 @@
   }
 
   // ---------- slide selection ----------
+  // Play order: a shuffled bag of the album's ids, taken from the end. upcoming() is what's next.
   var bag = [];
+  function allIds() { return lib.filter(function (m) { return !m.bad; }).map(function (m) { return m.id; }); }
   function bagRefill() {
     var showing = currentSlide ? currentSlide.ids : [];
-    bag = shuffle(lib.map(function (m) { return m.id; }).filter(function (id) { return showing.indexOf(id) < 0; }));
-    if (!bag.length) bag = shuffle(lib.map(function (m) { return m.id; }));
+    bag = shuffle(allIds().filter(function (id) { return showing.indexOf(id) < 0; }));
+    if (!bag.length) bag = shuffle(allIds());
   }
   function bagAdd(id) { bag.splice(Math.floor(Math.random() * (bag.length + 1)), 0, id); }
   function bagRemove(id) { bag = bag.filter(function (x) { return x !== id; }); }
+  function upcoming(n) {
+    if (bag.length < n) {
+      // Line up the next round behind this one so the look-ahead never runs dry.
+      var inBag = {};
+      bag.forEach(function (id) { inBag[id] = true; });
+      bag = shuffle(allIds().filter(function (id) { return !inBag[id]; })).concat(bag);
+    }
+    return bag.slice(-n).reverse();
+  }
+  // Next photo to show that's already downloaded (pred narrows it). Prefers the front of the bag.
   function bagTake(pred) {
-    if (!bag.length) bagRefill();
-    for (var i = bag.length - 1; i >= Math.max(0, bag.length - 15); i--) {
-      var id = bag[i];
-      if (!libById[id]) { bag.splice(i, 1); continue; }
-      if (!pred || pred(id)) { bag.splice(i, 1); return id; }
+    for (var pass = 0; pass < 2; pass++) {
+      if (!bag.length || pass === 1) {
+        if (pass === 1 && !cachedCount()) return null;
+        if (pass === 1) bagRefill();
+      }
+      for (var i = bag.length - 1; i >= 0; i--) {
+        var id = bag[i];
+        if (!libById[id]) { bag.splice(i, 1); continue; }
+        if (isCached(id) && (!pred || pred(id))) { bag.splice(i, 1); return id; }
+      }
+      if (pred) return null;   // nothing cached fits the pairing; don't reshuffle for it
     }
     return null;
   }
@@ -315,8 +453,13 @@
   }
 
   var slideCount = 0;
+  // Photos shown this round; when every photo has been shown, the album has "ended".
+  var seen = {}, seenCount = 0;
+  function markSeen(ids) { ids.forEach(function (id) { if (!seen[id]) { seen[id] = true; seenCount++; } }); }
+  function resetRound() { seen = {}; seenCount = 0; }
+  function roundDone() { var n = allIds().length; return n > 0 && seenCount >= n; }
   function buildSlide(firstId, single) {
-    if (!lib.length) return null;
+    if (!cachedCount()) return null;
     var first = firstId || bagTake();
     if (!first) return null;
     var ids = [first];
@@ -324,12 +467,13 @@
       if (mismatched(first)) {
         var p = bagTake(function (id) { return id !== first && mismatched(id); });
         if (p) ids.push(p);
-      } else if (lib.length >= 6 && slideCount % 7 === 6) {
+      } else if (cachedCount() >= 6 && slideCount % 7 === 6) {
         var a = bagTake(function (id) { return id !== first; });
         var b = a && bagTake(function (id) { return id !== first && id !== a; });
         if (a && b) ids.push(a, b); else if (a) bagAdd(a);
       }
     }
+    markSeen(ids);
     return { ids: ids };
   }
 
@@ -370,7 +514,7 @@
     var loads = [];
     for (var i = 0; i < ids.length; i++) {
       var blob = await cachedBlob('preview', ids[i]);
-      if (!blob) { dropLocal(ids[i]); continue; }
+      if (!blob) { if (libById[ids[i]]) { libById[ids[i]].c = false; saveLib(); } continue; }
       var url = URL.createObjectURL(blob);
       root._urls.push(url);
       var m = libById[ids[i]] || {};
@@ -422,7 +566,8 @@
     clearTimeout(timer);
     var node = await renderSlide(sl);
     if (token !== showToken) { disposeSlide(node); return; }
-    if (!node) { currentSlide = null; if (lib.length) { timer = setTimeout(function () { next(); }, 300); } updateEmpty(); return; }
+    if (!node) { if (cachedCount()) timer = setTimeout(function () { next(); }, 300); else stalled = true; updateEmpty(); return; }
+    stalled = false;
     sl = { ids: node._ids };
     if (mode) node.classList.add(mode);
     stage.appendChild(node);
@@ -447,13 +592,14 @@
     }
     slideCount++;
     if (controlsOpen) markSelection();
+    setTimeout(prefetch, 0);
     if (sl.ids.length === 1) setTimeout(function () { if (currentEl === node) playLive(node, sl.ids[0]); }, mode === 'instant' ? 300 : mode === 'fast' ? 600 : FADE_MS);
     schedule();
   }
 
   async function playLive(node, id) {
     var m = libById[id];
-    if (!settings.live || !m || !m.hasLive || sleeping) return;
+    if (!liveOn() || !m || !m.hasLive || sleeping) return;
     var blob = await cachedBlob('live', id);
     if (!blob || currentEl !== node) return;
     var url = URL.createObjectURL(blob);
@@ -463,7 +609,11 @@
     v.setAttribute('playsinline', ''); v.playsInline = true;
     v.preload = 'auto';
     v.src = url;
-    v.addEventListener('playing', function () { v.classList.add('on'); });
+    v.addEventListener('playing', function () {
+      // A clip whose video track can't be decoded "plays" as audio only: drop it, keep the still.
+      if (!v.videoWidth) { v.pause(); if (v.parentNode) v.parentNode.removeChild(v); return; }
+      v.classList.add('on');
+    });
     v.addEventListener('ended', function () { v.classList.remove('on'); setTimeout(function () { if (v.parentNode) v.parentNode.removeChild(v); }, 600); });
     v.addEventListener('error', function () { if (v.parentNode) v.parentNode.removeChild(v); });
     node._kbs[0].appendChild(v);
@@ -477,13 +627,25 @@
 
   function schedule() {
     clearTimeout(timer);
-    if (!paused && !sleeping && !galleryOpen && !albumsOpen) timer = setTimeout(function () { next(); }, settings.interval * 1000);
+    if (!paused && !sleeping && !galleryOpen && !albumsOpen) timer = setTimeout(function () {
+      if (updatePending && calm() && idle()) { reloadApp(); return; }
+      next();
+    }, settings.interval * 1000);
   }
 
+  // stalled: it was time for the next photo but none was downloaded yet; prefetch calls next() as
+  // soon as one is.
+  var stalled = false;
   function next(mode) {
+    if (dead) return;
     if (hIndex < hist.length - 1) { hIndex++; show(hist[hIndex], false, mode); return; }
+    if (roundDone()) {
+      if (settings.endMode !== 'repeat' && !switching) { advanceAlbum(); return; }
+      resetRound();
+    }
     var sl = buildSlide();
     if (sl) show(sl, true, mode);
+    else { stalled = true; setTimeout(prefetch, 0); }
   }
   function prev(mode) {
     if (hIndex > 0) { hIndex--; show(hist[hIndex], false, mode); }
@@ -521,11 +683,18 @@
   function hideControls() {
     controlsOpen = false;
     $('#controls').hidden = true;
+    $('#settings').hidden = true;
     clearTimeout(hideTimer);
     markSelection();
   }
   function bumpHide() { clearTimeout(hideTimer); hideTimer = setTimeout(hideControls, CONTROLS_HIDE_MS); }
+  function updateFavBtn() {
+    var id = selectedId || (currentSlide && currentSlide.ids[0]);
+    var m = id && libById[id];
+    $('#favBtn').classList.toggle('faved', !!(m && m.fav));
+  }
   function markSelection() {
+    updateFavBtn();
     var cells = stage.querySelectorAll('.cell');
     for (var i = 0; i < cells.length; i++) {
       var on = controlsOpen && cells.length > 1 && cells[i].getAttribute('data-id') === selectedId && cells[i].parentNode === currentEl;
@@ -535,16 +704,23 @@
 
   var toastTimer = null;
   function toast(msg) {
+    if (dead) return;
     var t = $('#toast');
     t.textContent = msg; t.hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.hidden = true; }, 3500);
   }
-  function status(msg) { var s = $('#status'); s.textContent = msg; s.hidden = !msg; }
+  function status(msg) { if (dead) return; var s = $('#status'); s.textContent = msg; s.hidden = !msg; }
 
   function renderSettings() {
     var toggles = document.querySelectorAll('.toggle');
-    for (var i = 0; i < toggles.length; i++) toggles[i].classList.toggle('on', !!settings[toggles[i].getAttribute('data-set')]);
+    for (var i = 0; i < toggles.length; i++) {
+      var k = toggles[i].getAttribute('data-set');
+      var unsupported = !hevcOk && (k === 'live' || k === 'sound');
+      toggles[i].classList.toggle('on', !unsupported && !!settings[k]);
+      toggles[i].classList.toggle('dis', unsupported);
+    }
+    $('#liveNote').hidden = hevcOk;
     var seg = $('#intervalSeg');
     seg.innerHTML = '';
     INTERVALS.forEach(function (s) {
@@ -553,8 +729,16 @@
       b.setAttribute('data-interval', s);
       seg.appendChild(b);
     });
+    var es = $('#endSeg');
+    es.innerHTML = '';
+    END_MODES.forEach(function (m) {
+      var b = el('button', settings.endMode === m[0] ? 'on' : '');
+      b.textContent = m[1];
+      b.setAttribute('data-end', m[0]);
+      es.appendChild(b);
+    });
     var ago = lastSync ? Math.round((Date.now() - lastSync) / 60000) : null;
-    var info = lib.length + ' photos saved on this frame' + (albumName ? ' from “' + albumName + '”' : '') +
+    var info = cachedCount() + ' of ' + lib.length + ' photos saved on this frame' + (albumName ? ' from “' + albumName + '”' : '') +
       '<br>' + (ago === null ? 'Never checked' : 'Last checked ' + (ago < 1 ? 'just now' : ago + ' min ago')) +
       (online ? '' : ' · offline') + '<br>Viewer ' + VERSION;
     $('#info').innerHTML = info;
@@ -566,11 +750,36 @@
   }
 
   function changeSetting(k) {
+    if (!hevcOk && (k === 'live' || k === 'sound')) { toast('This browser can’t play Live Photos (HEVC video)'); return; }
     settings[k] = !settings[k];
     saveSettings();
     renderSettings();
-    if (k === 'live') sync(false);
+    if (k === 'live') { if (settings.live) setTimeout(prefetch, 0); else sync(false); }
     if (k === 'collage' || k === 'motion') { hist = hist.slice(0, hIndex + 1); }
+  }
+
+  // ---------- favorite ----------
+  var favBusy = false;
+  async function toggleFav() {
+    var id = selectedId || (currentSlide && currentSlide.ids[0]);
+    var m = id && libById[id];
+    if (!m || favBusy) return;
+    favBusy = true;
+    var want = !m.fav;
+    m.fav = want; updateFavBtn();
+    try {
+      var r = await api(aq('asset/' + id + '/favorite'), { method: 'PUT', body: { favorite: want } });
+      setOnline(true);
+      if (r.status === 403) throw { msg: 'Only the person who added this photo can favorite it' };
+      if (!r.ok) throw { msg: 'Couldn’t change the favorite' };
+      saveLib();
+      toast(want ? '★ Added to favorites' : 'Removed from favorites');
+    } catch (e) {
+      m.fav = !want; updateFavBtn();
+      if (e && e.offline) { setOnline(false); toast('Favorites need an internet connection'); }
+      else toast((e && e.msg) || 'Couldn’t change the favorite');
+    } finally { favBusy = false; }
+    bumpHide();
   }
 
   // ---------- trash ----------
@@ -585,8 +794,8 @@
       if (confirmUrl) URL.revokeObjectURL(confirmUrl);
       confirmUrl = b ? URL.createObjectURL(b) : '';
       $('#confirmImg').src = confirmUrl;
-      $('#confirmSub').textContent = 'It’s taken out of the “' + (albumName || 'frame') +
-        '” album. The photo itself stays in Immich.';
+      $('#confirmSub').textContent = 'Remove from album: it’s taken out of “' + (albumName || 'this album') +
+        '” and stays in Immich. Delete photo: it goes to Immich’s trash, where it can be restored for 30 days.';
       $('#confirm').hidden = false;
     });
   }
@@ -595,11 +804,11 @@
     if (confirmUrl) { URL.revokeObjectURL(confirmUrl); confirmUrl = null; }
     setPausedForDialog(false);
   }
-  async function doTrash() {
+  async function doTrash(del) {
     var id = trashId;
     closeConfirm();
     if (!id) return;
-    pending.push({ id: id, album: albumId }); savePending();
+    pending.push({ id: id, album: albumId, del: !!del }); savePending();
     var showing = currentSlide && currentSlide.ids.indexOf(id) >= 0;
     hist = hist.filter(function (s) { return s.ids.indexOf(id) < 0; });
     hIndex = Math.min(hIndex, hist.length - 1);
@@ -608,10 +817,11 @@
     if (showing) { hIndex = hist.length - 1; next(); }
     try {
       var refused = await flushPending();
-      toast(refused ? 'This album is view-only · it can’t be removed here' : 'Removed from the frame');
+      toast(refused ? (del ? 'Only the person who added this photo can delete it' : 'This album is view-only · it can’t be removed here')
+        : (del ? 'Moved to Immich’s trash' : 'Removed from the album'));
       if (refused) sync(false);
     }
-    catch (e) { if (e.offline) { setOnline(false); toast('Removed · will sync when back online'); } }
+    catch (e) { if (e.offline) { setOnline(false); toast((del ? 'Deleted' : 'Removed') + ' · will sync when back online'); } }
   }
   var dialogPaused = false;
   function setPausedForDialog(v) {
@@ -652,6 +862,7 @@
   // ---------- sleep ----------
   function goSleep() {
     hideControls();
+    closeGallery(); closeAlbums();
     keepAwake(false);
     sleeping = true;
     clearTimeout(timer);
@@ -678,7 +889,7 @@
     var g = $('#gallery'), grid = $('#grid');
     grid.innerHTML = '';
     var items = lib.slice().sort(function (a, b) { return (b.date || '').localeCompare(a.date || ''); });
-    $('#gcount').textContent = items.length + ' photo' + (items.length === 1 ? '' : 's') + (frameName ? ' · ' + frameName + '’s frame' : '');
+    $('#gcount').textContent = items.length + ' photo' + (items.length === 1 ? '' : 's') + ' · ' + cachedCount() + ' saved on this frame';
     if (io) io.disconnect();
     io = 'IntersectionObserver' in window ? new IntersectionObserver(onTiles, { root: g, rootMargin: '400px 0px' }) : null;
     items.forEach(function (m) {
@@ -692,19 +903,51 @@
     });
     g.hidden = false;
     g.scrollTop = 0;
+    updateSubbar();
   }
   function onTiles(entries) {
     entries.forEach(function (e) { if (e.isIntersecting) loadTile(e.target); else unloadTile(e.target); });
   }
+  // Tiles load three at a time from the small thumbnails. Photos not downloaded yet are fetched
+  // (online only); photos cached before thumbnails existed get one made on first view.
+  var tileQueue = [], tileActive = 0;
   function loadTile(t) {
     var id = t.getAttribute('data-id');
     if (galleryUrls[id]) return;
     galleryUrls[id] = 'loading';
-    cachedBlob('preview', id).then(function (b) {
-      if (!b || !galleryOpen || galleryUrls[id] !== 'loading') { if (galleryUrls[id] === 'loading') delete galleryUrls[id]; return; }
-      galleryUrls[id] = URL.createObjectURL(b);
-      t.firstChild.src = galleryUrls[id];
-    });
+    tileQueue.push(t);
+    pumpTiles();
+  }
+  function pumpTiles() {
+    while (tileActive < 3 && tileQueue.length) {
+      var t = tileQueue.shift(), id = t.getAttribute('data-id');
+      if (galleryUrls[id] !== 'loading') continue;       // scrolled away before its turn
+      tileActive++;
+      tileBlob(id).then((function (t, id) {
+        return function (b) { tileActive--; showTile(t, id, b); pumpTiles(); };
+      })(t, id));
+    }
+  }
+  async function tileBlob(id) {
+    try {
+      var tb = await cachedBlob('thumb', id);
+      if (tb) return tb;
+      if (!isCached(id) && !(online && await ensureCached(id))) return null;
+      tb = await cachedBlob('thumb', id);
+      if (tb) return tb;
+      var pb = await cachedBlob('preview', id);
+      if (!pb) return null;
+      var info = await analyze(pb);
+      if (info && info.thumb) { putBlob('thumb', id, info.thumb, 'image/jpeg'); return info.thumb; }
+      return pb;
+    } catch (e) { return null; }
+  }
+  function showTile(t, id, b) {
+    if (!galleryOpen || galleryUrls[id] !== 'loading') return;
+    if (!b) { delete galleryUrls[id]; t.classList.add('off'); return; }
+    t.classList.remove('off');
+    galleryUrls[id] = URL.createObjectURL(b);
+    t.firstChild.src = galleryUrls[id];
   }
   function unloadTile(t) {
     var id = t.getAttribute('data-id');
@@ -718,19 +961,26 @@
     if (!galleryOpen || closingGallery) return;
     closingGallery = true;
     // Draw the picked photo behind the gallery first, so it's already there when the gallery closes.
+    if (openId && libById[openId] && !isCached(openId)) {
+      status('Loading…');
+      var got = await ensureCached(openId);
+      status('');
+      if (!got) { closingGallery = false; toast('That photo isn’t saved on this frame yet · needs internet'); return; }
+    }
     if (openId && libById[openId]) { try { await show(buildSlide(openId, true), true, 'instant'); } catch (e) { console.warn(e); } }
     closingGallery = false;
     galleryOpen = false;
     if (io) { io.disconnect(); io = null; }
     Object.keys(galleryUrls).forEach(function (id) { if (galleryUrls[id] !== 'loading') URL.revokeObjectURL(galleryUrls[id]); });
-    galleryUrls = {};
+    galleryUrls = {}; tileQueue = [];
     $('#grid').innerHTML = '';
     $('#gallery').hidden = true;
+    updateSubbar();
     schedule();
   }
 
   // ---------- albums ----------
-  var switching = false, albumsOpen = false, albumUrls = [];
+  var switching = false, albumsOpen = false, albumUrls = [], aio = null;
 
   function updateQrText() {
     $('#qrText').textContent = albumId && defaultName ? 'Scan to add photos to “' + defaultName + '”' : 'Scan to add photos';
@@ -742,6 +992,7 @@
     list.innerHTML = '<p class="amsg">Loading albums…</p>';
     albumsOpen = true;
     $('#albums').hidden = false;
+    updateSubbar();
     clearTimeout(timer);
     var d;
     try { d = await (await api('albums')).json(); setOnline(true); }
@@ -753,39 +1004,74 @@
     if (!albumsOpen) return;
     list.innerHTML = '';
     var current = albumId || d.defaultAlbum;
-    d.items.forEach(function (a) {
-      var isDefault = a.id === d.defaultAlbum;
-      if (isDefault) store.set('defaultAlbumId', a.id);
-      if (isDefault && a.name !== defaultName) { defaultName = a.name; store.set('defaultName', defaultName); }
-      var b = el('button', 'acard' + (a.id === current ? ' cur' : ''));
-      b.setAttribute('data-album', a.id);
-      var cov = el('div', 'acover');
-      var img = el('img'); img.alt = '';
-      img.onload = function () { img.classList.add('ok'); };
-      cov.appendChild(img);
-      b.appendChild(cov);
-      var t = el('div', 'aname'); t.textContent = a.name; b.appendChild(t);
-      var m = el('div', 'ameta');
-      m.textContent = a.count + ' item' + (a.count === 1 ? '' : 's') + (isDefault ? ' · uploads go here' : '') + (a.id === current ? ' · showing' : '');
-      b.appendChild(m);
-      list.appendChild(b);
-      if (a.cover) {
-        api('album/' + a.id + '/cover').then(function (r) { return r.ok ? r.blob() : null; }).then(function (bl) {
-          if (!bl || !albumsOpen) return;
-          var u = URL.createObjectURL(bl); albumUrls.push(u); img.src = u;
-        }).catch(function () {});
+    // The frame's own album first; then the rest by year of their newest photo (newest first),
+    // newest first within a year, like Immich's default "Most recent photo" sort; empty ones last.
+    var ordered = orderedAlbums(d);
+    var mine = ordered.filter(function (a) { return a.id === d.defaultAlbum; });
+    var others = ordered.filter(function (a) { return a.id !== d.defaultAlbum; });
+    var groups = [], byKey = {};
+    others.forEach(function (a) {
+      var y = a.end ? a.end.slice(0, 4) : 'No photos';
+      if (!byKey[y]) { byKey[y] = []; groups.push({ title: y, items: byKey[y] }); }
+      byKey[y].push(a);
+    });
+    if (mine.length) groups.unshift({ title: 'This frame’s album', items: mine });
+    // Covers load as cards scroll into view (an account can have hundreds of albums).
+    if (aio) aio.disconnect();
+    aio = 'IntersectionObserver' in window ? new IntersectionObserver(function (es) {
+      es.forEach(function (e) { if (e.isIntersecting) { aio.unobserve(e.target); loadCover(e.target); } });
+    }, { root: $('#albums'), rootMargin: '300px 0px' }) : null;
+    groups.forEach(function (g) {
+      var h = el('h3', 'ayear'); h.textContent = g.title; list.appendChild(h);
+      g.items.forEach(function (a) { list.appendChild(albumCard(a, a.id === d.defaultAlbum, a.id === current)); });
+      // The upload QR sits next to the frame's own album.
+      var qr = store.get('qr', '');
+      if (g.items === mine && qr) {
+        var q = el('div', 'aqr');
+        var qq = el('div', 'qr'); qq.innerHTML = qr; q.appendChild(qq);
+        var qt = el('div', 'qrtext'); qt.textContent = 'Scan to add photos to “' + (mine[0] ? mine[0].name : 'this frame') + '”'; q.appendChild(qt);
+        list.appendChild(q);
       }
     });
+    var cur = list.querySelector('.acard.cur');
+    if (cur) cur.classList.add('kfocus');
   }
 
-  function closeAlbums() {
+  function albumCard(a, isDefault, isCurrent) {
+    if (isDefault && a.name !== defaultName) { defaultName = a.name; store.set('defaultName', defaultName); }
+    if (isDefault) store.set('defaultAlbumId', a.id);
+    var b = el('button', 'acard' + (isCurrent ? ' cur' : ''));
+    b.setAttribute('data-album', a.id);
+    var cov = el('div', 'acover');
+    var img = el('img'); img.alt = '';
+    img.onload = function () { img.classList.add('ok'); };
+    cov.appendChild(img);
+    b.appendChild(cov);
+    var t = el('div', 'aname'); t.textContent = a.name; b.appendChild(t);
+    var m = el('div', 'ameta');
+    m.textContent = a.count + ' item' + (a.count === 1 ? '' : 's') + (isDefault ? ' · uploads go here' : '') + (isCurrent ? ' · showing' : '');
+    b.appendChild(m);
+    if (a.cover) { if (aio) aio.observe(b); else loadCover(b); }
+    return b;
+  }
+  function loadCover(card) {
+    var id = card.getAttribute('data-album'), img = card.querySelector('img');
+    api('album/' + id + '/cover').then(function (r) { return r.ok ? r.blob() : null; }).then(function (bl) {
+      if (!bl || !albumsOpen) return;
+      var u = URL.createObjectURL(bl); albumUrls.push(u); img.src = u;
+    }).catch(function () {});
+  }
+
+  function closeAlbums(quiet) {
     if (!albumsOpen) return;
     albumsOpen = false;
+    updateSubbar();
+    if (aio) { aio.disconnect(); aio = null; }
     $('#albums').hidden = true;
     $('#albumList').innerHTML = '';
     albumUrls.forEach(function (u) { URL.revokeObjectURL(u); });
     albumUrls = [];
-    schedule();
+    if (!quiet) schedule();
   }
 
   async function pickAlbum(id, name) {
@@ -805,12 +1091,58 @@
     albumName = name || ''; store.set('albumName', albumName);
     lib = []; reindex(); saveLib(); store.set('libAlbum', id);
     bag = []; hist = []; hIndex = -1;
+    stalled = true;                                       // show the new album's first photo as soon as it's in
+    resetRound();
     lastSync = 0; store.set('lastSync', 0);
     cachePromise = null;
     try { await caches.delete(PHOTO_CACHE); } catch (e) { /* ignore */ }
     updateQrText();
     toast('Switching to “' + (albumName || 'the frame’s album') + '”…');
     await sync(false);
+  }
+
+  // Album order shared by the picker and "Next album": the frame's own album, then by year of the
+  // newest photo (newest first), newest first within a year; empty albums last.
+  function orderedAlbums(d) {
+    var mine = d.items.filter(function (a) { return a.id === d.defaultAlbum; });
+    var others = d.items.filter(function (a) { return a.id !== d.defaultAlbum; });
+    others.sort(function (a, b) { return (b.end || '').localeCompare(a.end || '') || a.name.localeCompare(b.name); });
+    return mine.concat(others);
+  }
+
+  // End of the album with "Next album" / "Random album": move on (albums with photos only).
+  var advancing = false, advanceTries = 0;
+  async function advanceAlbum() {
+    if (advancing) return;
+    advancing = true;
+    try {
+      var d = await (await api('albums')).json();
+      var list = orderedAlbums(d).filter(function (a) { return a.count > 0; });
+      var cur = albumId || d.defaultAlbum, target = null;
+      if (settings.endMode === 'next') {
+        var i = list.map(function (a) { return a.id; }).indexOf(cur);
+        target = list[(i + 1) % list.length];
+      } else {
+        var others = list.filter(function (a) { return a.id !== cur; });
+        target = others[Math.floor(Math.random() * others.length)];
+      }
+      if (!target || target.id === cur) { resetRound(); advancing = false; next(); return; }
+      advanceTries++;
+      await switchAlbum(target.id === d.defaultAlbum ? null : target.id, target.name);
+    } catch (e) {
+      // Offline or failed: keep going round this album.
+      resetRound(); advancing = false; next(); return;
+    }
+    advancing = false;
+    // Landed on an album with no photos (e.g. videos only)? Try another, a few times.
+    if (!lib.length && advanceTries < 5) advanceAlbum(); else advanceTries = 0;
+  }
+
+  function updateSubbar() {
+    $('#subbar').hidden = !(galleryOpen || albumsOpen);
+    $('#sbGallery').classList.toggle('on', galleryOpen);
+    $('#sbAlbums').classList.toggle('on', albumsOpen);
+    if (!galleryOpen && !albumsOpen && !controlsOpen) $('#settings').hidden = true;
   }
 
   // ---------- empty / login ----------
@@ -832,8 +1164,9 @@
     next: function () { next('instant'); bumpHide(); },
     pause: function () { setPaused(!paused); bumpHide(); },
     trash: askTrash,
-    gallery: openGallery,
-    albums: openAlbums,
+    fav: toggleFav,
+    gallery: function () { if (galleryOpen) closeGallery(); else { closeAlbums(true); openGallery(); } },
+    albums: function () { if (albumsOpen) closeAlbums(); else { if (galleryOpen) closeGallery(); openAlbums(); } },
     closeAlbums: closeAlbums,
     refresh: function () { sync(true); bumpHide(); },
     sleep: goSleep,
@@ -841,7 +1174,8 @@
     fullscreen: function () { goFullscreen(); hideControls(); },
     closeGallery: function () { closeGallery(); },
     cancelTrash: closeConfirm,
-    doTrash: doTrash,
+    doTrash: function () { doTrash(false); },
+    doDelete: function () { doTrash(true); },
     saveKey: function () {
       var v = $('#keyInput').value.trim();
       if (!v) return;
@@ -853,11 +1187,12 @@
 
   document.addEventListener('click', function (e) {
     var t = e.target;
-    var b = t.closest ? t.closest('[data-act],[data-set],[data-interval]') : null;
+    var b = t.closest ? t.closest('[data-act],[data-set],[data-interval],[data-end]') : null;
     if (b) {
       e.stopPropagation();
       if (b.hasAttribute('data-act')) { var f = actions[b.getAttribute('data-act')]; if (f) f(); }
       else if (b.hasAttribute('data-set')) { changeSetting(b.getAttribute('data-set')); bumpHide(); }
+      else if (b.hasAttribute('data-end')) { settings.endMode = b.getAttribute('data-end'); saveSettings(); renderSettings(); bumpHide(); }
       else { settings.interval = +b.getAttribute('data-interval'); saveSettings(); renderSettings(); schedule(); bumpHide(); }
       return;
     }
@@ -916,17 +1251,52 @@
   $('#sleep').addEventListener('click', wake);
   $('#sleep').addEventListener('touchend', function (e) { e.preventDefault(); wake(); }, { passive: false });
 
+  // Keyboard cursor for the gallery and album views.
+  function cursorItems() { return document.querySelectorAll(galleryOpen ? '#grid .tile' : '#albumList .acard'); }
+  function moveCursor(step) {
+    var items = cursorItems(), at = -1;
+    for (var i = 0; i < items.length; i++) if (items[i].classList.contains('kfocus')) { at = i; items[i].classList.remove('kfocus'); }
+    if (!items.length) return;
+    var n = at < 0 ? 0 : Math.max(0, Math.min(items.length - 1, at + step));
+    items[n].classList.add('kfocus');
+    try { items[n].scrollIntoView({ block: 'nearest' }); } catch (e) { items[n].scrollIntoView(false); }
+  }
+  function openCursor() {
+    var c = document.querySelector(galleryOpen ? '#grid .tile.kfocus' : '#albumList .acard.kfocus');
+    if (!c) return;
+    if (galleryOpen) closeGallery(c.getAttribute('data-id'));
+    else pickAlbum(c.getAttribute('data-album'), c.querySelector('.aname').textContent);
+  }
+
+  // Keys: ← → prev/next (cursor in gallery/albums), ↑ ↓ slideshow ⇄ gallery ⇄ albums, Enter opens,
+  // space pause, f favorite, Delete/Backspace remove…, r refresh, s sleep, g gallery, a albums, Esc close.
   document.addEventListener('keydown', function (e) {
+    if (dead) return;
     if (e.target && e.target.tagName === 'INPUT') return;
-    if (e.key === 'ArrowRight') next('instant');
-    else if (e.key === 'ArrowLeft') prev('instant');
-    else if (e.key === ' ') setPaused(!paused);
-    else if (e.key === 'g') galleryOpen ? closeGallery() : openGallery();
-    else if (e.key === 'Escape') { hideControls(); closeGallery(); closeAlbums(); }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    var k = e.key && e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (sleeping) { e.preventDefault(); wake(); return; }
+    if (!$('#confirm').hidden) { if (k === 'Escape') { e.preventDefault(); closeConfirm(); } return; }
+    if ((galleryOpen || albumsOpen) && (k === 'ArrowRight' || k === 'ArrowLeft')) {
+      e.preventDefault(); moveCursor(k === 'ArrowRight' ? 1 : -1); return;
+    }
+    if ((galleryOpen || albumsOpen) && k === 'Enter') { e.preventDefault(); openCursor(); return; }
+    if (k === 'ArrowRight') next('instant');
+    else if (k === 'ArrowLeft') prev('instant');
+    else if (k === ' ') { e.preventDefault(); setPaused(!paused); }
+    else if (k === 'g') actions.gallery();
+    else if (k === 'a') actions.albums();
+    else if (k === 'r') sync(true);
+    else if (k === 's') goSleep();
+    else if (k === 'f' && !galleryOpen && !albumsOpen) toggleFav();
+    else if ((k === 'Delete' || k === 'Backspace') && !galleryOpen && !albumsOpen) { e.preventDefault(); askTrash(); }
+    else if (k === 'ArrowUp') { e.preventDefault(); if (albumsOpen) return; if (galleryOpen) { closeGallery(); openAlbums(); } else openGallery(); }
+    else if (k === 'ArrowDown') { e.preventDefault(); if (albumsOpen) { closeAlbums(); openGallery(); } else if (galleryOpen) closeGallery(); }
+    else if (k === 'Escape') { hideControls(); closeGallery(); closeAlbums(); }
   });
 
-  window.addEventListener('online', function () { sync(false); });
-  window.addEventListener('offline', function () { setOnline(false); });
+  window.addEventListener('online', function () { if (dead) return; setOnline(true); sync(false); setTimeout(prefetch, 0); });
+  window.addEventListener('offline', function () { if (!dead) setOnline(false); });
   window.addEventListener('resize', function () { hist = hist.slice(0, hIndex + 1); });
 
   // ---------- boot ----------
@@ -941,14 +1311,16 @@
   setQr(qr);
   updateQrText();
   updateEmpty();
-  if (lib.length) next();
+  if (cachedCount()) next();
   sync(false);
-  setInterval(function () { sync(false); }, SYNC_EVERY_MS);
-  setInterval(function () {
+  intervals.push(setInterval(function () { sync(false); }, SYNC_EVERY_MS));
+  intervals.push(setInterval(function () {
     if (online && navigator.onLine !== false) return;
-    api('ping', { timeout: 8000 }).then(function () {
+    api('ping', { timeout: 8000 }).then(function (r) {
       setOnline(true);
+      r.json().then(function (d) { checkAppVersion(d && d.ver, false); }, function () {});
       if (Date.now() - lastSync > SYNC_EVERY_MS / 2 || pending.length) sync(false);
+      setTimeout(prefetch, 0);
     }).catch(function () { setOnline(false); });
-  }, PING_EVERY_MS);
+  }, PING_EVERY_MS));
 })();

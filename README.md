@@ -5,35 +5,56 @@ tiny proxy server. It was made for cheap Android picture frames (Frameo-style, A
 ARM, 2 GB RAM). It runs in any browser or WebView from roughly 2019 onwards (Firefox 68+,
 Chromium 80+).
 
-Unlike frame apps that stream every slide from the server, this one **downloads the whole album into
-the browser's storage once** and plays from there. Repeat slides cost no bandwidth. When the internet
-drops, the frame keeps going and shows a small "offline" icon.
+Unlike frame apps that stream every slide from the server, this one **keeps the photos in the
+browser's storage**. It downloads a few photos ahead of the slideshow and keeps everything it
+downloads, so over time it builds a full offline copy. Repeat slides cost no bandwidth. When the
+internet drops, the frame keeps going with what it has and shows a small "offline" icon.
 
 ## Features
 
-- **Offline-first.** Photos and Live Photo clips live in the Cache API, and a service worker keeps
-  the app itself available offline.
-- **Background sync every 15 minutes**, plus a Refresh button. New photos are downloaded, photos
-  removed from the album are dropped, and edited photos are re-fetched.
+- **Offline-first, progressive.** Photos live in the Cache API, and a service worker keeps the app
+  itself available offline.
+  - It keeps the next 10 photos in play order downloaded and tops up as it plays.
+  - Startup only needs the first photo.
+- **Listing sync every 15 minutes**, plus a Refresh button.
+  - New uploads move to the front of the queue.
+  - Photos removed from the album are dropped.
+  - Edited photos are re-fetched.
 - **Slideshow.** Slow crossfades, Ken Burns pan and zoom, and a blurred fill behind photos that don't
   match the screen shape. Portrait photos on a landscape screen are paired side by side, with a
   three-photo collage now and then.
 - **Captions** show the photo's date and place (city, state or country) from EXIF. There's no clock.
-- **Live Photos** play their motion clip once, muted by default. There are settings for sound and
-  for turning Live Photos off.
+- **Live Photos** play their motion clip once, muted by default, with settings for sound and for
+  turning them off.
+  - iPhone clips are HEVC. Browsers that can't decode HEVC, such as older Android WebViews, get
+    Live Photos switched off automatically.
 - **Tap for controls:**
   - prev / pause / next;
-  - remove from album (asks first, and queues the removal while offline);
-  - gallery, albums, refresh, sleep;
+  - ★ favorite (Immich only lets a photo's owner favorite it);
+  - remove: asks Keep it / Remove from album / Delete photo. Delete moves the photo to Immich's
+    trash, where it can be restored for 30 days, and only works for the photo's owner. Removals
+    made offline are queued;
+  - gallery, albums, refresh, sleep (the gallery and album views keep a smaller version of the bar);
   - settings for speed, motion, collages and Live Photos.
 - **Upload QR.** Tapping also shows a QR code for an upload link, such as an
   [Immich Public Proxy](https://github.com/alangrainger/immich-public-proxy) upload share, so anyone
   standing at the frame can add photos.
-- **Gallery.** Pinch, or tap the grid button, to browse every downloaded photo. Tap one to jump to
-  it.
+- **Gallery.** Pinch, or tap the grid button, to browse the whole album. Tap a photo to jump to it.
+  - Tiles use small thumbnails the browser makes from the downloaded photos.
+  - Photos not downloaded yet load as they scroll into view.
 - **Album picker.** The frame shows its default album, but can switch to any album the owner can see,
-  including albums shared with them. Switching clears the cache and downloads the new album from
-  scratch.
+  including albums shared with them.
+  - The picker groups albums by year, with the frame's own album and its upload QR first.
+  - Switching clears the cache.
+- **Keyboard / remote:**
+  - ← → previous/next, and space pauses.
+  - ↑ opens the gallery and then the album picker, and ↓ goes back.
+  - In those views, ← → move the selection, Enter opens it and Esc closes.
+  - f favorites, Delete or Backspace opens the remove dialog, r refreshes and s sleeps (any key
+    wakes it).
+  - g toggles the gallery and a toggles the albums.
+- **When an album ends:** repeat it, go to the next album, or pick a random one (a setting).
+- **Self-updating.** Frames notice a new version on their next sync and reload at a quiet moment.
 - **Screen wake lock** while showing photos. Sleep blanks the screen and releases the lock.
 
 ## How it works
@@ -45,7 +66,8 @@ frame (browser / WebView)  ──HTTPS──>  this server (Bun)  ──>  Immic
 
 Each frame has a **secret**. The server maps it to one Immich user's API key and a default album,
 and the API key never reaches the frame. The server only exposes albums that user can see, and the
-only change it can make is "remove this asset from this album". Nothing is ever deleted from Immich.
+only changes it can make are removing a photo from the album, (un)favoriting it, and moving it to
+Immich's trash. Nothing is ever deleted permanently.
 
 Routes, all under `/frame` by default (`FRAME_VIEWER_BASE`):
 
@@ -55,7 +77,8 @@ Routes, all under `/frame` by default (`FRAME_VIEWER_BASE`):
 | `GET /frame/api/assets?album=` | album listing (images only, small metadata) |
 | `GET /frame/api/asset/:id/preview` | Immich "preview" size JPEG (~1440 px) |
 | `GET /frame/api/asset/:id/live` | Live Photo motion clip |
-| `DELETE /frame/api/asset/:id?album=` | remove from album |
+| `PUT /frame/api/asset/:id/favorite` | `{"favorite": true}` |
+| `DELETE /frame/api/asset/:id?album=` | remove from album (`&delete=1`: move to Immich's trash) |
 | `GET /frame/api/albums`, `/album/:id/cover` | album picker |
 | `GET /frame/api/qr.svg`, `/config`, `/ping` | upload QR, frame info, connectivity check |
 
@@ -68,8 +91,8 @@ The frame sends its secret as `Authorization: Bearer …`. It reads the secret f
 
 In Immich, sign in as the user whose albums the frame shows and create an API key with:
 
-`album.read`, `asset.read`, `asset.view`, `albumAsset.delete` (`albumAsset.delete` is only needed
-for the remove button).
+`album.read`, `asset.read`, `asset.view`, `albumAsset.delete`, `asset.update` and `asset.delete`.
+The last three are only needed for remove from album, favorite and delete respectively.
 
 ### 2. Config
 

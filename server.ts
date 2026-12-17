@@ -4,7 +4,8 @@
 // one owner's Immich API key. The frame shows one album at a time: by default the frame's own
 // album (e.g. the one a public upload link feeds), or any other album the owner can see (owned or
 // shared with them), picked on the frame. The proxy only exposes assets of albums the owner can see, and the
-// only write it can do is "remove this asset from this album".
+// only writes it can do are "remove from this album", "(un)favorite" and "move to Immich's trash"
+// (recoverable for 30 days; never a permanent delete).
 //
 // A frame's secret, default album and API key come either straight from config.json, or from an
 // ImmichFrame config dir (Settings.yml + api-key), so an existing ImmichFrame setup can be reused.
@@ -20,10 +21,12 @@
 //   GET    /frame/api/assets            album listing (images only, slim metadata)
 //   GET    /frame/api/asset/:id/preview ~1440px JPEG
 //   GET    /frame/api/asset/:id/live    Live Photo motion part (MP4), 404 if none
+//   PUT    /frame/api/asset/:id/favorite  {favorite: bool}: Immich favorite (owner's own photos only)
 //   DELETE /frame/api/asset/:id         remove the asset from the album (not from Immich)
+//   DELETE /frame/api/asset/:id?delete=1  move the asset to Immich's trash (owner's own photos only)
 // The asset routes take ?album=<id>; without it they use the frame's default album.
 
-import { readFileSync, existsSync, statSync } from "node:fs";
+import { readFileSync, existsSync, statSync, readdirSync } from "node:fs";
 import { join, dirname, resolve, extname } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 
@@ -41,10 +44,13 @@ type FrameCfg = {
   secret?: string; secretFile?: string; albumId?: string; apiKey?: string; apiKeyFile?: string;
 };
 type Frame = FrameCfg & { uploadUrl: string; albumId: string; apiKey: string; secret: Buffer; qr: string };
-type Album = { id: string; name: string; count: number; cover: string | null; shared: boolean };
+type Album = {
+  id: string; name: string; count: number; cover: string | null; shared: boolean;
+  start: string | null; end: string | null; // dates of its oldest / newest photo
+};
 type Item = {
   id: string; v: string; date: string | null; city: string | null; state: string | null;
-  country: string | null; live: string | null; w: number | null; h: number | null;
+  country: string | null; live: string | null; w: number | null; h: number | null; fav: boolean;
 };
 
 const cfg = JSON.parse(readFileSync(CONFIG_PATH, "utf8")) as { immichUrl: string; frames: FrameCfg[] };
@@ -114,6 +120,8 @@ async function listAlbums(f: Frame, maxAgeMs: number) {
     count: a.assetCount || 0,
     cover: a.albumThumbnailAssetId || null,
     shared: !!a.shared,
+    start: a.startDate || null,
+    end: a.endDate || null,
   }));
   // The frame's own album first, then by name.
   items.sort((a, b) => (b.id === f.albumId ? 1 : 0) - (a.id === f.albumId ? 1 : 0) || a.name.localeCompare(b.name));
@@ -162,6 +170,7 @@ async function listAlbum(f: Frame, albumId: string, maxAgeMs: number) {
         live: a.livePhotoVideoId || null,
         w: a.width || null,
         h: a.height || null,
+        fav: !!a.isFavorite,
       });
     }
     page = d.assets.nextPage ? Number(d.assets.nextPage) : null;
@@ -175,6 +184,19 @@ async function albumItem(f: Frame, albumId: string, id: string) {
   let l = await listAlbum(f, albumId, 5 * 60_000);
   if (!l.byId.has(id)) l = await listAlbum(f, albumId, 0); // added since the cached listing
   return l.byId.get(id) || null;
+}
+
+// Fingerprint of the PWA's files. Frames compare it on every sync and reload themselves when the
+// viewer has been updated (static files can change without a server restart).
+let appVer = { at: 0, v: "" };
+function appVersion() {
+  if (Date.now() - appVer.at < 10_000) return appVer.v;
+  const parts = readdirSync(PUBLIC_DIR).sort().map((n) => {
+    const st = statSync(join(PUBLIC_DIR, n));
+    return `${n}:${st.size}:${st.mtimeMs}`;
+  });
+  appVer = { at: Date.now(), v: Bun.hash(parts.join("|")).toString(36) };
+  return appVer.v;
 }
 
 const json = (body: unknown, status = 200) =>
@@ -204,6 +226,37 @@ async function proxy(f: Frame, path: string) {
     if (v) headers.set(h, v);
   }
   return new Response(r.body, { status: 200, headers });
+}
+
+async function setFavorite(f: Frame, albumId: string, id: string, req: Request) {
+  const item = await albumItem(f, albumId, id);
+  if (!item) return json({ error: "not in album" }, 404);
+  let fav: boolean;
+  try {
+    fav = !!((await req.json()) as any).favorite;
+  } catch {
+    return json({ error: "bad body" }, 400);
+  }
+  const r = await immich(f, "/assets", { method: "PUT", body: JSON.stringify({ ids: [id], isFavorite: fav }) });
+  // Immich only lets an asset's owner change it; 400/403 means it's someone else's photo.
+  if (r.status === 400 || r.status === 403) return json({ error: "not allowed" }, 403);
+  if (!r.ok) return json({ error: `immich ${r.status}` }, 502);
+  item.fav = fav;
+  console.log(`[${f.id}] ${fav ? "favorited" : "unfavorited"} ${id}`);
+  return json({ ok: true, favorite: fav });
+}
+
+async function trashAsset(f: Frame, albumId: string, id: string) {
+  const item = await albumItem(f, albumId, id);
+  if (!item) return json({ ok: true }); // already gone from the album
+  // Without "force" Immich moves it to the trash, where it can be restored for 30 days.
+  const r = await immich(f, "/assets", { method: "DELETE", body: JSON.stringify({ ids: [id] }) });
+  if (r.status === 400 || r.status === 403) return json({ error: "not allowed" }, 403);
+  if (!r.ok) return json({ error: `immich ${r.status}` }, 502);
+  lists.delete(f.id + ":" + albumId);
+  albumLists.delete(f.id);
+  console.log(`[${f.id}] moved ${id} to Immich trash`);
+  return json({ ok: true });
 }
 
 async function removeFromAlbum(f: Frame, albumId: string, id: string) {
@@ -256,7 +309,7 @@ async function handle(req: Request): Promise<Response> {
   if (!f) return json({ error: "unauthorized" }, 401);
   const api = rel.slice(4); // after "/api"
 
-  if (api === "/ping") return json({ ok: true, frame: f.name });
+  if (api === "/ping") return json({ ok: true, frame: f.name, ver: appVersion() });
   if (api === "/config") return json({ name: f.name, uploadUrl: f.uploadUrl, defaultAlbum: f.albumId });
   if (api === "/qr.svg") {
     if (!f.qr) return new Response("", { status: 204, headers: { "cache-control": "no-store" } });
@@ -278,13 +331,15 @@ async function handle(req: Request): Promise<Response> {
   if (api === "/assets") {
     const l = await listAlbum(f, albumId, 30_000);
     const al = (await listAlbums(f, 5 * 60_000)).byId.get(albumId);
-    return json({ name: f.name, album: { id: albumId, name: al ? al.name : "", isDefault: albumId === f.albumId },
+    return json({ name: f.name, ver: appVersion(), album: { id: albumId, name: al ? al.name : "", isDefault: albumId === f.albumId },
       count: l.items.length, items: l.items });
   }
-  const m = api.match(/^\/asset\/([^/]+)(?:\/(preview|live))?$/);
+  const m = api.match(/^\/asset\/([^/]+)(?:\/(preview|live|favorite))?$/);
   if (m && UUID.test(m[1])) {
-    if (m[2] && req.method === "GET") return media(f, albumId, m[1], m[2]);
-    if (!m[2] && req.method === "DELETE") return removeFromAlbum(f, albumId, m[1]);
+    if (m[2] === "favorite" && req.method === "PUT") return setFavorite(f, albumId, m[1], req);
+    if (m[2] && m[2] !== "favorite" && req.method === "GET") return media(f, albumId, m[1], m[2]);
+    if (!m[2] && req.method === "DELETE")
+      return url.searchParams.get("delete") === "1" ? trashAsset(f, albumId, m[1]) : removeFromAlbum(f, albumId, m[1]);
   }
   return json({ error: "not found" }, 404);
 }

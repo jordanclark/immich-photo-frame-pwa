@@ -10,6 +10,83 @@ browser's storage**. It downloads a few photos ahead of the slideshow and keeps 
 downloads, so over time it builds a full offline copy. Repeat slides cost no bandwidth. When the
 internet drops, the frame keeps going with what it has and shows a small "offline" icon.
 
+![A photo on the frame, with its date and place](docs/screenshots/slideshow.jpg)
+
+## A quick tour
+
+### Split screen and collages
+
+A portrait photo on a landscape frame would waste half the screen, so portrait photos are paired side
+by side. Every seventh slide or so is a three-photo collage. Each photo keeps its own caption.
+
+<p>
+<img src="docs/screenshots/pair.jpg" width="49%" alt="Two portrait photos side by side">
+<img src="docs/screenshots/collage.jpg" width="49%" alt="A three-photo collage">
+</p>
+
+### Tap for controls
+
+Tap the frame to show the controls bar and the upload QR code:
+- previous / pause / next;
+- remove and ★ favorite;
+- albums and the grid view;
+- refresh, sleep and settings.
+
+The bar hides itself again after 20 seconds.
+
+![The controls bar and the upload QR code, after starring a photo](docs/screenshots/controls.jpg)
+
+### The QR code: family can add photos from their phone
+
+This is the feature that makes a frame work for family members. The QR code links to an upload page
+for the frame's album, such as an [Immich Public Proxy](https://github.com/alangrainger/immich-public-proxy)
+upload share. Anyone standing at the frame can scan it with their phone's camera and add photos, with
+no account and no app. New uploads go to the front of the queue, so they show up within a few
+minutes.
+
+A frame with no photos yet shows the code full size, so a brand-new frame explains itself:
+
+![An empty frame showing a large QR code](docs/screenshots/empty-qr.jpg)
+
+### Curate the library from the frame
+
+The frame is a good place to tidy up a photo library: you see every photo eventually, one at a time.
+
+- **★ Star** a photo you love. It becomes a favorite in Immich, so the best shots are easy to find
+  later in Immich's Favorites.
+- **Remove** a photo that shouldn't be on the frame. The frame asks what to do:
+  - **Remove from album** takes it off the frame but keeps it in Immich;
+  - **Delete photo** moves it to Immich's trash, where it can be restored for 30 days.
+
+  Immich only lets a photo's owner star or delete it.
+
+![The remove dialog: Keep it, Remove from album, Delete photo](docs/screenshots/remove.jpg)
+
+- **Change albums.** The frame shows its own album by default, but it can switch to any album its
+  owner can see. The picker groups albums by year, with the frame's album and its upload QR first.
+
+![The album picker](docs/screenshots/albums.jpg)
+
+### Grid view
+
+Pinch, or tap the grid button, to see the whole album. Tap a photo to jump to it.
+
+![The grid view](docs/screenshots/gallery.jpg)
+
+### Settings
+
+![Settings: Live Photos, motion, collages, speed and end-of-album behaviour](docs/screenshots/settings.jpg)
+
+Settings cover:
+- Live Photos and their sound;
+- Ken Burns motion and collages;
+- how long each photo shows;
+- what happens when the album ends: repeat it, go to the next album, or pick a random one.
+
+<sub>The screenshots come from a demo server. The photos are stock photos from Unsplash
+([credits](docs/screenshots/CREDITS.md)); the captions and albums are made up; and the QR code
+points to example.com.</sub>
+
 ## Features
 
 - **Offline-first, progressive.** Photos live in the Cache API, and a service worker keeps the app

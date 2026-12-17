@@ -9,6 +9,8 @@
  * - "Remove" takes the photo out of the album on the server. Offline removals are queued.
  * - It shows one album at a time: the frame's own upload album by default, or any album the owner
  *   can see. Switching albums clears the photo cache.
+ * - Without the Cache API (not a secure context, e.g. framed by an http:// Home Assistant dashboard)
+ *   photos are kept in memory instead, capped at MEM_CACHE_BYTES, so nothing survives a reload.
  *
  * Written for Firefox 68 and Android System WebView 106: ES2017, no optional chaining / nullish
  * coalescing / class fields.
@@ -19,6 +21,7 @@
   var VERSION = '1.1.0';
   var PHOTO_CACHE = 'frame-photos-v1';
   var AHEAD = 10;   // photos kept downloaded ahead of the slideshow
+  var MEM_CACHE_BYTES = 80 * 1024 * 1024;   // in-memory photo cache cap when there's no Cache API
   var SYNC_EVERY_MS = 15 * 60 * 1000;
   var PING_EVERY_MS = 60 * 1000;
   var FADE_MS = 1600;
@@ -80,6 +83,10 @@
   //   c: preview cached, a: aspect ratio (once cached), hasLive: clip cached, bad: undecodable}]
   var lib = store.get('lib', []);
   lib.forEach(function (m) { if (m.c === undefined) m.c = true; });   // pre-progressive versions cached everything
+  // An https page inside an http one (Home Assistant's iframe card) isn't a secure context, so
+  // there's no Cache API: photos go in memory and whatever the last page load cached is gone.
+  var memCache = typeof caches === 'undefined' ? memoryCache(MEM_CACHE_BYTES) : null;
+  if (memCache) lib.forEach(function (m) { m.c = false; m.hasLive = false; });
   var libById = {};
   function reindex() { libById = {}; lib.forEach(function (m) { libById[m.id] = m; }); }
   reindex();
@@ -118,7 +125,34 @@
 
   // ---------- photo cache ----------
   var cachePromise = null;
-  function photoCache() { if (!cachePromise) cachePromise = caches.open(PHOTO_CACHE); return cachePromise; }
+  function photoCache() {
+    if (!cachePromise) cachePromise = memCache ? Promise.resolve(memCache) : caches.open(PHOTO_CACHE);
+    return cachePromise;
+  }
+  // The slice of the Cache interface used here (match / put / delete), held in a Map in insertion
+  // order and trimmed oldest-first past maxBytes. A trimmed photo just looks uncached: renderSlide
+  // and prefetch download it again when it comes up.
+  function memoryCache(maxBytes) {
+    var map = new Map(), bytes = 0;
+    function drop(k) { var b = map.get(k); if (b) { bytes -= b.size; map.delete(k); } }
+    return {
+      match: function (k) {
+        var b = map.get(k);
+        if (!b) return Promise.resolve(undefined);
+        map.delete(k); map.set(k, b);                    // recently used: keep it longest
+        return Promise.resolve(new Response(b));
+      },
+      put: function (k, res) {
+        return res.blob().then(function (b) {
+          drop(k); map.set(k, b); bytes += b.size;
+          var it = map.keys();
+          while (bytes > maxBytes && map.size > 1) drop(it.next().value);
+        });
+      },
+      delete: function (k) { var had = map.has(k); drop(k); return Promise.resolve(had); },
+      clear: function () { map.clear(); bytes = 0; }
+    };
+  }
   function ck(kind, id) { return ROOT + 'cache/' + kind + '/' + id; }
   function cachedBlob(kind, id) {
     return photoCache().then(function (c) { return c.match(ck(kind, id)); }).then(function (r) { return r ? r.blob() : null; });
@@ -1097,7 +1131,8 @@
     resetRound();
     lastSync = 0; store.set('lastSync', 0);
     cachePromise = null;
-    try { await caches.delete(PHOTO_CACHE); } catch (e) { /* ignore */ }
+    if (memCache) memCache.clear();
+    else try { await caches.delete(PHOTO_CACHE); } catch (e) { /* ignore */ }
     updateQrText();
     toast('Switching to “' + (albumName || 'the frame’s album') + '”…');
     await sync(false);

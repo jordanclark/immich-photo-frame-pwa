@@ -1,0 +1,22 @@
+# Add this service to your Immich docker-compose.yml (so it can reach immich-server by name),
+# or run it on its own and set immichUrl in config.json to your Immich URL.
+services:
+  photo-frame:
+    build: .
+    container_name: photo_frame
+    restart: always
+    ports:
+      - '8090:8090'
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    environment:
+      FRAME_VIEWER_CONFIG: /config/config.json
+    volumes:
+      - ./config:/config:ro
+      # Only when reusing ImmichFrame config dirs (see "immichframeDir" in config.example.json):
+      # - /path/to/immichframe/config:/frames/frame2:ro

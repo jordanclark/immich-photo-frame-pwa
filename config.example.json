@@ -1,0 +1,19 @@
+{
+  "immichUrl": "http://immich-server:2283",
+  "frames": [
+    {
+      "id": "frame1",
+      "name": "Living room",
+      "albumId": "00000000-0000-0000-0000-000000000000",
+      "secretFile": "frame1.secret",
+      "apiKeyFile": "frame1.api-key",
+      "uploadUrl": "https://example.com/upload/s/your-share",
+      "qrFile": "frame1-qr.svg"
+    },
+    {
+      "id": "frame2",
+      "name": "Reusing an ImmichFrame setup",
+      "immichframeDir": "/frames/frame2"
+    }
+  ]
+}

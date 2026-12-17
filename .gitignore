@@ -1,0 +1,6 @@
+# Real frame config holds secrets and API keys
+/config/
+*.secret
+*.api-key
+node_modules/
+.DS_Store

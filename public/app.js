@@ -1294,7 +1294,7 @@
     else if ((k === 'Delete' || k === 'Backspace') && !galleryOpen && !albumsOpen) { e.preventDefault(); askTrash(); }
     else if (k === 'ArrowUp') { e.preventDefault(); if (albumsOpen) return; if (galleryOpen) { closeGallery(); openAlbums(); } else openGallery(); }
     else if (k === 'ArrowDown') { e.preventDefault(); if (albumsOpen) { closeAlbums(); openGallery(); } else if (galleryOpen) closeGallery(); }
-    else if (k === 'Escape') { hideControls(); closeGallery(); closeAlbums(); }
+    else if (k === 'Escape') { e.preventDefault(); hideControls(); closeGallery(); closeAlbums(); }
   });
 
   window.addEventListener('online', function () { if (dead) return; setOnline(true); sync(false); setTimeout(prefetch, 0); });

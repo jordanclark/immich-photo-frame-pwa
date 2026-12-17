@@ -1027,10 +1027,11 @@
       // The upload QR sits next to the frame's own album.
       var qr = store.get('qr', '');
       if (g.items === mine && qr) {
+        // Laid out like an album card: the QR stands in for the cover, the words sit below it.
         var q = el('div', 'aqr');
-        var qq = el('div', 'qr'); qq.innerHTML = qr; q.appendChild(qq);
-        var qt = el('div', 'qrtext'); qt.appendChild(document.createTextNode('Scan to add photos to'));
-        var qb = el('b'); qb.textContent = mine[0] ? mine[0].name : 'this frame'; qt.appendChild(qb); q.appendChild(qt);
+        var qc = el('div', 'acover'); var qq = el('div', 'qr'); qq.innerHTML = qr; qc.appendChild(qq); q.appendChild(qc);
+        var qn = el('div', 'aname'); qn.textContent = 'Add photos'; q.appendChild(qn);
+        var qm = el('div', 'ameta'); qm.textContent = 'Scan with a phone to upload to ' + (mine[0] ? mine[0].name : 'this frame'); q.appendChild(qm);
         list.appendChild(q);
       }
     });

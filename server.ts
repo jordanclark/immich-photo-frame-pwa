@@ -284,12 +284,18 @@ const TYPES: Record<string, string> = {
 function staticFile(rel: string) {
   const file = resolve(PUBLIC_DIR, "." + (rel === "/" || rel === "" ? "/index.html" : rel));
   if (!file.startsWith(PUBLIC_DIR + "/") || !existsSync(file) || !statSync(file).isFile()) return null;
-  return new Response(Bun.file(file), {
-    headers: {
-      "content-type": TYPES[extname(file)] || "application/octet-stream",
-      "cache-control": "no-cache",
-    },
-  });
+  const headers = {
+    "content-type": TYPES[extname(file)] || "application/octet-stream",
+    "cache-control": "no-cache",
+  };
+  // Cloudflare (and some browsers) cache .js/.css for hours whatever the origin says, so the page
+  // asks for them with the app version in the URL: every deploy gets URLs nothing has cached yet.
+  if (file === resolve(PUBLIC_DIR, "index.html")) {
+    const v = appVersion();
+    const html = readFileSync(file, "utf8").replace(/(href|src)="(app\.(?:css|js))"/g, `$1="$2?v=${v}"`);
+    return new Response(html, { headers: { ...headers, "cache-control": "no-store" } });
+  }
+  return new Response(Bun.file(file), { headers });
 }
 
 async function handle(req: Request): Promise<Response> {

@@ -20,7 +20,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.1.0';
+  var VERSION = '1.2.0';
   var PHOTO_CACHE = 'frame-photos-v1';
   var AHEAD = 10;   // photos kept downloaded ahead of the slideshow
   var MEM_CACHE_BYTES = 80 * 1024 * 1024;   // in-memory photo cache cap when there's no Cache API
@@ -835,7 +835,9 @@
       toggles[i].classList.toggle('on', !unsupported && !!settings[k]);
       toggles[i].classList.toggle('dis', unsupported);
     }
-    $('#liveNote').hidden = hevcOk;
+    // Browsers that can't play Live Photo clips (HEVC) don't get their settings at all.
+    var lr = document.querySelectorAll('.liveRow');
+    for (var j = 0; j < lr.length; j++) lr[j].hidden = !hevcOk;
     var seg = $('#intervalSeg');
     seg.innerHTML = '';
     INTERVALS.forEach(function (s) {

@@ -62,13 +62,15 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 /* ---- controls ---- */
 #controls { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 10; background: rgba(0,0,0,0.28); }
 .bar { position: absolute; left: 50%; bottom: 4vmin; transform: translateX(-50%); display: flex; align-items: center;
-  background: var(--ui); border-radius: 99px; padding: 0.8vmin 1.4vmin; white-space: nowrap; }
-.bar button { width: 10vmin; height: 10vmin; min-width: 48px; min-height: 48px; font-size: 4.6vmin; border-radius: 99px;
+  background: var(--ui); border-radius: 99px; padding: 0.8vmin 1.4vmin; white-space: nowrap;
+  width: -moz-max-content; width: max-content; max-width: calc(100vw - 3vmin); box-sizing: border-box; }
+/* Buttons squeeze narrower when the bar doesn't fit (a portrait screen). */
+.bar button { flex: 0 1 10vmin; width: 10vmin; height: 10vmin; min-width: 0; min-height: 48px; font-size: 4.6vmin; border-radius: 99px;
   display: inline-flex; align-items: center; justify-content: center; margin: 0 0.3vmin; }
 .bar button:active { background: rgba(255,255,255,0.16); }
 #favBtn.faved { color: #f5c542; }
 #favBtn.faved .icon path { fill: currentColor; }
-.bar .sep { width: 1px; height: 6vmin; background: var(--line); margin: 0 1vmin; }
+.bar .sep { flex: none; width: 1px; height: 6vmin; background: var(--line); margin: 0 1vmin; }
 .qrcard { position: absolute; top: 3.5vmin; right: 3.5vmin; background: #fff; color: #222; border-radius: 2.2vmin; padding: 2vmin; width: 26vmin; text-align: center; }
 .qr svg { display: block; width: 100%; height: auto; }
 .qrtext { font-size: 2.3vmin; font-weight: 600; margin-top: 1.2vmin; }

@@ -48,6 +48,9 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .pair .cap .p, .collage .cap .p { font-size: 2vmin; }
 /* Photos on the right half of the screen keep their caption in the lower right. */
 .pair.land .c1 .cap, .collage.land .c1 .cap, .collage.land .c2 .cap, .collage.port .c2 .cap { text-align: right; }
+/* In portrait the top photo's caption sits in its top left, away from the bottom photo's. */
+.pair.port .c0 .cap, .collage.port .c0 .cap { top: 0; bottom: auto; padding: 1.8vmin 2.2vmin 7vmin;
+  background: linear-gradient(to top, rgba(0,0,0,0), rgba(0,0,0,0.5)); }
 
 /* ---- small overlays ---- */
 #badges { position: fixed; top: 1.8vmin; right: 2vmin; font-size: 3.2vmin; z-index: 5; pointer-events: none; }

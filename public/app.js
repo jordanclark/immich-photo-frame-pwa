@@ -545,7 +545,7 @@
     var layout = ids.length === 1 ? 'single' : ids.length === 2 ? 'pair' : 'collage';
     var root = el('div', 'slide ' + layout + (landscape() ? ' land' : ' port'));
     root._urls = []; root._kbs = []; root._ids = ids;
-    var loads = [];
+    var loads = [], shownD = {}, shownP = {};
     for (var i = 0; i < ids.length; i++) {
       var blob = await cachedBlob('preview', ids[i]);
       if (!blob) { if (libById[ids[i]]) { libById[ids[i]].c = false; saveLib(); } continue; }
@@ -559,7 +559,11 @@
       var img = el('img'); img.alt = '';
       kb.appendChild(img); cell.appendChild(kb);
       root._kbs.push(kb);
-      var d = fmtDate(m.date), pl = fmtPlace(m);
+      // In a pair or collage, only caption a date or place not already shown on an earlier photo.
+      // A collage's small photos never show a place (no room).
+      var d = fmtDate(m.date), pl = layout === 'collage' && i > 0 ? '' : fmtPlace(m);
+      if (shownD[d]) d = ''; else if (d) shownD[d] = true;
+      if (shownP[pl]) pl = ''; else if (pl) shownP[pl] = true;
       if (d || pl) {
         var cap = el('div', 'cap');
         if (d) { var dd = el('div', 'd'); dd.textContent = d; cap.appendChild(dd); }

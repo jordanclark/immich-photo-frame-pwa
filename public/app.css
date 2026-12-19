@@ -46,7 +46,8 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .pair .cap, .collage .cap { padding: 7vmin 2.2vmin 1.8vmin; }
 .pair .cap .d, .collage .cap .d { font-size: 2.4vmin; }
 .pair .cap .p, .collage .cap .p { font-size: 2vmin; }
-.collage .c1 .cap .p, .collage .c2 .cap .p { display: none; }
+/* Photos on the right half of the screen keep their caption in the lower right. */
+.pair.land .c1 .cap, .collage.land .c1 .cap, .collage.land .c2 .cap, .collage.port .c2 .cap { text-align: right; }
 
 /* ---- small overlays ---- */
 #badges { position: fixed; top: 1.8vmin; right: 2vmin; font-size: 3.2vmin; z-index: 5; pointer-events: none; }

@@ -543,9 +543,10 @@
     var ids = sl.ids.filter(function (id) { return libById[id]; });
     if (!ids.length) return null;
     var layout = ids.length === 1 ? 'single' : ids.length === 2 ? 'pair' : 'collage';
-    var root = el('div', 'slide ' + layout + (landscape() ? ' land' : ' port'));
+    var land = landscape();
+    var root = el('div', 'slide ' + layout + (land ? ' land' : ' port'));
     root._urls = []; root._kbs = []; root._ids = ids;
-    var loads = [], shownD = {}, shownP = {};
+    var loads = [], cells = [];
     for (var i = 0; i < ids.length; i++) {
       var blob = await cachedBlob('preview', ids[i]);
       if (!blob) { if (libById[ids[i]]) { libById[ids[i]].c = false; saveLib(); } continue; }
@@ -559,20 +560,25 @@
       var img = el('img'); img.alt = '';
       kb.appendChild(img); cell.appendChild(kb);
       root._kbs.push(kb);
-      // In a pair or collage, only caption a date or place not already shown on an earlier photo.
-      // A collage's small photos never show a place (no room).
-      var d = fmtDate(m.date), pl = layout === 'collage' && i > 0 ? '' : fmtPlace(m);
-      if (shownD[d]) d = ''; else if (d) shownD[d] = true;
-      if (shownP[pl]) pl = ''; else if (pl) shownP[pl] = true;
-      if (d || pl) {
-        var cap = el('div', 'cap');
-        if (d) { var dd = el('div', 'd'); dd.textContent = d; cap.appendChild(dd); }
-        if (pl) { var pp = el('div', 'p'); pp.textContent = pl; cap.appendChild(pp); }
-        cell.appendChild(cap);
-      }
+      cells.push({ cell: cell, m: m, i: i });
       root.appendChild(cell);
       loads.push(loadImg(img, url));
     }
+    // Captions go to the photo in the lower-left corner first (c0 in landscape, c1 in portrait,
+    // where the photos stack), and the others only show a date or place not already on screen.
+    // A collage's other small photos never show a place (no room).
+    var first = land ? 0 : 1, shownD = {}, shownP = {};
+    cells.sort(function (a, b) { return (a.i === first ? -1 : a.i) - (b.i === first ? -1 : b.i); });
+    cells.forEach(function (c) {
+      var d = fmtDate(c.m.date), pl = layout === 'collage' && c.i > 0 && c.i !== first ? '' : fmtPlace(c.m);
+      if (shownD[d]) d = ''; else if (d) shownD[d] = true;
+      if (shownP[pl]) pl = ''; else if (pl) shownP[pl] = true;
+      if (!d && !pl) return;
+      var cap = el('div', 'cap');
+      if (d) { var dd = el('div', 'd'); dd.textContent = d; cap.appendChild(dd); }
+      if (pl) { var pp = el('div', 'p'); pp.textContent = pl; cap.appendChild(pp); }
+      c.cell.appendChild(cap);
+    });
     if (!root._kbs.length) { disposeSlide(root); return null; }
     await Promise.all(loads);
     return root;

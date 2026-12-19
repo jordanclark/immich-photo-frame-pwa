@@ -17,7 +17,8 @@ internet drops, the frame keeps going with what it has and shows a small "offlin
 ### Split screen and collages
 
 A portrait photo on a landscape frame would waste half the screen, so portrait photos are paired side
-by side. Every seventh slide or so is a three-photo collage. Each photo keeps its own caption.
+by side. Every seventh slide or so is a three-photo collage. A date or place already shown on one of
+the photos isn't repeated on the others, and captions on the right half of the screen are right-aligned.
 
 <p>
 <img src="docs/screenshots/pair.jpg" width="49%" alt="Two portrait photos side by side">
@@ -80,8 +81,10 @@ Pinch, or tap the grid button, to see the whole album. Tap a photo to jump to it
 Settings cover:
 - Live Photos and their sound;
 - Ken Burns motion and collages;
+- random order, or by date (oldest first);
 - how long each photo shows;
-- what happens when the album ends: repeat it, go to the next album, or pick a random one.
+- what happens when the album ends: repeat it, go to the next album, or pick a random one;
+- **Download all**, which saves the whole album on the frame now instead of a few photos at a time.
 
 <sub>The screenshots come from a demo server. The photos are stock photos from Unsplash
 ([credits](docs/screenshots/CREDITS.md)); the captions and albums are made up; and the QR code
@@ -91,7 +94,10 @@ points to example.com.</sub>
 
 - **Offline-first, progressive.** Photos live in the Cache API, and a service worker keeps the app
   itself available offline.
-  - It keeps the next 10 photos in play order downloaded and tops up as it plays.
+  - It keeps the next 10 photos in play order downloaded and tops up as it plays. The play order is
+    worked out ahead of time (random or by date), so the look-ahead knows what's coming.
+  - **Download all** (Settings) fetches the rest of the album in the background, after the look-ahead.
+    It carries on after a reload and stops by itself when everything is saved.
   - Startup only needs the first photo.
 - **Listing sync every 15 minutes**, plus a Refresh button.
   - New uploads move to the front of the queue.

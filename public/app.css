@@ -83,6 +83,8 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .tile.off::after { content: "Not saved yet"; position: absolute; top: 50%; left: 0; right: 0; text-align: center; font-size: 1.8vmin; opacity: 0.45; }
 .seg button { font-size: 2.3vmin; padding: 0.9vmin 1.5vmin; border-radius: 1vmin; margin-left: 0.6vmin; background: rgba(255,255,255,0.1); }
 .seg button.on { background: #fff; color: #111; }
+.pill { font-size: 2.3vmin; padding: 0.9vmin 2vmin; border-radius: 99px; background: rgba(255,255,255,0.16); white-space: nowrap; margin-left: 1.5vmin; }
+.pill:disabled { opacity: 0.4; }
 .info { font-size: 2vmin; opacity: 0.65; margin: 1.4vmin 0 0; line-height: 1.5; }
 
 /* ---- gallery ---- */

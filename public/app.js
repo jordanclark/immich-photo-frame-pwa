@@ -3,7 +3,9 @@
  * - Every 15 minutes (and on Refresh) it fetches the album's listing (metadata only).
  * - Photos are downloaded progressively: the next AHEAD photos in play order are kept ready in the
  *   Cache API, topped up as the slideshow advances. Everything downloaded stays cached, so over time
- *   the frame builds a full offline copy; with no network it plays whatever it has.
+ *   the frame builds a full offline copy; with no network it plays whatever it has. "Download all"
+ *   (Settings) fetches the rest of the album right away.
+ * - Play order is random (a shuffled bag, so the look-ahead knows what's next) or by date.
  * - Live Photo clips (iPhone clips are HEVC) are only used when the browser can play HEVC; otherwise
  *   the Live Photos setting is switched off automatically.
  * - "Remove" takes the photo out of the album on the server. Offline removals are queued.
@@ -51,7 +53,7 @@
     set: function (k, v) { try { localStorage.setItem('frame.' + k, JSON.stringify(v)); } catch (e) { /* full or blocked */ } }
   };
 
-  var defaults = { live: true, sound: false, motion: true, collage: true, interval: 30, endMode: 'repeat' };
+  var defaults = { live: true, sound: false, motion: true, collage: true, shuffle: true, interval: 30, endMode: 'repeat' };
   var END_MODES = [['repeat', 'Repeat'], ['next', 'Next album'], ['random', 'Random album']];
   var settings = Object.assign({}, defaults, store.get('settings', {}));
   function saveSettings() { store.set('settings', settings); }
@@ -227,6 +229,7 @@
         await putBlob('preview', id, blob, 'image/jpeg');
         if (info.thumb) await putBlob('thumb', id, info.thumb, 'image/jpeg');
         m.a = info.a; m.c = true; saveLib();
+        onCached(id);
       }
       if (liveOn() && m.live && !m.hasLive && !m.noLive) {
         m.hasLive = await downloadLive(id);
@@ -237,7 +240,12 @@
     })().then(function (v) { delete inflight[id]; return v; }, function (e) {
       delete inflight[id];
       if (e.offline) setOnline(false);
-      else {
+      else if (isQuota(e)) {
+        // Out of storage: not this photo's fault. Stop downloading until the next sync.
+        if (!storageFull) toast('This frame’s storage is full · can’t save more photos');
+        storageFull = true;
+        if (saveAll) setSaveAll(false);
+      } else {
         // Refused by the server (not a network problem): skip it until the next sync retries it.
         console.warn('download', id, e);
         if (libById[id] && !libById[id].c) { libById[id].bad = true; saveLib(); }
@@ -260,23 +268,55 @@
     }
   }
 
-  // Keep the next AHEAD photos in play order downloaded, one at a time.
+  function isQuota(e) {
+    return !!e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || /quota/i.test(e.message || ''));
+  }
+  var storageFull = false;
+
+  // "Download all": once the look-ahead is ready, keep downloading the rest of the album. Saved, so
+  // it carries on after a reload; it turns itself off when everything is in (or on an album switch).
+  var saveAll = store.get('saveAll', false) && !memCache;
+  function setSaveAll(v) { saveAll = v; store.set('saveAll', v); refreshCounts(); }
+  function workLeft() { var n = 0; for (var i = 0; i < lib.length; i++) if (needsWork(lib[i].id)) n++; return n; }
+
+  // A photo finished downloading: update the counts on whatever is open.
+  function onCached(id) {
+    refreshCounts();
+    if (galleryOpen) {
+      var t = $('#grid .tile.off[data-id="' + id + '"]');
+      if (t) { t.classList.remove('off'); loadTile(t); }
+    }
+  }
+  function refreshCounts() {
+    if (galleryOpen) galleryCount();
+    if (!$('#settings').hidden) renderSettings();
+  }
+
+  // Keep the next AHEAD photos in play order downloaded, one at a time (then the rest, with
+  // "Download all"; the look-ahead is checked again before every download, so it always comes first).
   var prefetching = false;
   async function prefetch() {
     if (prefetching || !key || dead) return;
     prefetching = true;
     try {
       for (;;) {
+        if (storageFull) break;
         var todo = upcoming(AHEAD).filter(needsWork);
+        // An app update waits for downloads to stop; "Download all" picks up again after the reload.
+        if (!todo.length && saveAll && !updatePending) todo = lib.filter(function (m) { return needsWork(m.id); }).map(function (m) { return m.id; });
         if (!todo.length) break;
         if (!currentSlide && !cachedCount()) status('Loading photos…');
         var ok = await ensureCached(todo[0]);
         if (!ok && !online) break;                        // offline: try again when we're back
-        if (ok && (stalled || !currentSlide) && !galleryOpen && !albumsOpen) next();
+        if (ok && needSlide() && !galleryOpen && !albumsOpen) next();
         updateEmpty();
       }
     } finally {
       prefetching = false;
+      if (saveAll && lib.length && !workLeft()) {
+        setSaveAll(false);
+        toast('All ' + cachedCount() + ' photos are saved on this frame');
+      }
       if (currentSlide || cachedCount() || online) status('');
       else status('Waiting for the internet…');
     }
@@ -307,6 +347,7 @@
     if (dead) return;
     if (syncing || !key) { if (manual && syncing) toast('Already checking…'); return; }
     syncing = true;
+    storageFull = false;
     var added = 0, removed = 0;
     if (manual) status('Checking for new photos…');
     try {
@@ -353,7 +394,7 @@
       // New photos join the catalog; after the first load they're next in line, so uploads show up soon.
       var fresh = remote.filter(function (x) { return !libById[x.id]; });
       fresh.forEach(function (x) { var n = Object.assign({}, x, { c: false }); lib.push(n); libById[n.id] = n; });
-      if (!firstLoad) { added = fresh.length; shuffle(fresh.map(function (x) { return x.id; })).forEach(function (id) { bag.push(id); }); }
+      if (!firstLoad) { added = fresh.length; arrange(fresh.map(function (x) { return x.id; })).forEach(function (id) { bag.push(id); }); }
 
       // Live Photos off (or unplayable here): free the space their clips take.
       if (!liveOn()) {
@@ -379,7 +420,7 @@
         if (!lib.length && currentEl) { disposeSlide(currentEl); currentEl = null; currentSlide = null; }
       }
       updateEmpty();
-      if ((!currentSlide || stalled) && cachedCount() && !galleryOpen) next();
+      if (needSlide() && cachedCount() && !galleryOpen) next();
     }
   }
   // ---------- self-update ----------
@@ -442,33 +483,54 @@
   }
 
   // ---------- slide selection ----------
-  // Play order: a shuffled bag of the album's ids, taken from the end. upcoming() is what's next.
+  // Play order: a bag of the album's ids, taken from the end, so what's coming is known ahead of
+  // time and upcoming() can download it. Random order shuffles the bag; otherwise it's by date,
+  // oldest first, carrying on after a reload from the last photo shown (orderPos).
   var bag = [];
   function allIds() { return lib.filter(function (m) { return !m.bad; }).map(function (m) { return m.id; }); }
+  function dateKey(id) { var m = libById[id]; return ((m && m.date) || '') + '|' + id; }
+  // ids in bag order (the last plays first). resume: in date order, start after orderPos.
+  function arrange(ids, resume) {
+    if (settings.shuffle) return shuffle(ids);
+    var keys = {};
+    ids.forEach(function (id) { keys[id] = dateKey(id); });
+    var asc = ids.slice().sort(function (a, b) { return keys[a] < keys[b] ? -1 : keys[a] > keys[b] ? 1 : 0; });
+    var pos = resume && store.get('orderPos', '');
+    if (pos) {
+      var i = 0;
+      while (i < asc.length && keys[asc[i]] <= pos) i++;
+      asc = asc.slice(i).concat(asc.slice(0, i));
+    }
+    return asc.reverse();
+  }
   function bagRefill() {
     var showing = currentSlide ? currentSlide.ids : [];
-    bag = shuffle(allIds().filter(function (id) { return showing.indexOf(id) < 0; }));
-    if (!bag.length) bag = shuffle(allIds());
+    bag = arrange(allIds().filter(function (id) { return showing.indexOf(id) < 0; }), true);
+    if (!bag.length) bag = arrange(allIds(), true);
   }
-  function bagAdd(id) { bag.splice(Math.floor(Math.random() * (bag.length + 1)), 0, id); }
+  // Put a photo back: anywhere when shuffled, next in line in date order.
+  function bagAdd(id) { if (settings.shuffle) bag.splice(Math.floor(Math.random() * (bag.length + 1)), 0, id); else bag.push(id); }
   function bagRemove(id) { bag = bag.filter(function (x) { return x !== id; }); }
   function upcoming(n) {
+    if (!bag.length) bagRefill();
     if (bag.length < n) {
       // Line up the next round behind this one so the look-ahead never runs dry.
       var inBag = {};
       bag.forEach(function (id) { inBag[id] = true; });
-      bag = shuffle(allIds().filter(function (id) { return !inBag[id]; })).concat(bag);
+      bag = arrange(allIds().filter(function (id) { return !inBag[id]; })).concat(bag);
     }
     return bag.slice(-n).reverse();
   }
   // Next photo to show that's already downloaded (pred narrows it). Prefers the front of the bag.
+  // In date order a collage partner (pred) only comes from the next few, so it stays close in date.
   function bagTake(pred) {
     for (var pass = 0; pass < 2; pass++) {
       if (!bag.length || pass === 1) {
         if (pass === 1 && !cachedCount()) return null;
         if (pass === 1) bagRefill();
       }
-      for (var i = bag.length - 1; i >= 0; i--) {
+      var stop = pred && !settings.shuffle ? Math.max(0, bag.length - AHEAD) : 0;
+      for (var i = bag.length - 1; i >= stop; i--) {
         var id = bag[i];
         if (!libById[id]) { bag.splice(i, 1); continue; }
         if (isCached(id) && (!pred || pred(id))) { bag.splice(i, 1); return id; }
@@ -508,6 +570,7 @@
       }
     }
     markSeen(ids);
+    if (!settings.shuffle && !single) store.set('orderPos', dateKey(first));
     return { ids: ids };
   }
 
@@ -605,7 +668,15 @@
 
   // mode: undefined = slow crossfade (slideshow), 'fast' = short fade (tapped next/prev),
   // 'instant' = no fade (picked in the gallery; rendered behind it before it closes).
+  // Nothing on screen yet (and none being drawn), or the slideshow is waiting for a download. A
+  // second next() while the first slide is still being drawn would skip a photo.
+  var drawing = 0;
+  function needSlide() { return stalled || (!currentSlide && !drawing); }
   async function show(sl, push, mode) {
+    drawing++;
+    try { await showSlide(sl, push, mode); } finally { drawing--; }
+  }
+  async function showSlide(sl, push, mode) {
     var token = ++showToken;
     clearTimeout(timer);
     var node = await renderSlide(sl);
@@ -786,6 +857,13 @@
       '<br>' + (ago === null ? 'Never checked' : 'Last checked ' + (ago < 1 ? 'just now' : ago + ' min ago')) +
       (online ? '' : ' · offline') + '<br>Viewer ' + VERSION;
     $('#info').innerHTML = info;
+    $('#saveAllRow').hidden = !!memCache || !lib.length;
+    var left = workLeft();
+    $('#saveAllText').textContent = saveAll ? 'Downloading… ' + cachedCount() + ' of ' + lib.length
+      : left ? 'Save every photo for offline' : 'Every photo is saved';
+    var sb = $('#saveAllBtn');
+    sb.textContent = saveAll ? 'Stop' : 'Download all';
+    sb.disabled = !saveAll && !left;
     if (navigator.storage && navigator.storage.estimate) {
       navigator.storage.estimate().then(function (e) {
         if (e && e.usage) $('#info').innerHTML = info + ' · ' + Math.round(e.usage / 1048576) + ' MB used';
@@ -800,6 +878,14 @@
     renderSettings();
     if (k === 'live') { if (settings.live) setTimeout(prefetch, 0); else sync(false); }
     if (k === 'collage' || k === 'motion') { hist = hist.slice(0, hIndex + 1); }
+    if (k === 'shuffle') {
+      // Start the new order now (date order from the oldest photo), and download what's next in it.
+      hist = hist.slice(0, hIndex + 1);
+      store.set('orderPos', '');
+      bag = [];
+      resetRound();
+      setTimeout(prefetch, 0);
+    }
   }
 
   // ---------- favorite ----------
@@ -933,7 +1019,7 @@
     var g = $('#gallery'), grid = $('#grid');
     grid.innerHTML = '';
     var items = lib.slice().sort(function (a, b) { return (b.date || '').localeCompare(a.date || ''); });
-    $('#gcount').textContent = items.length + ' photo' + (items.length === 1 ? '' : 's') + ' · ' + cachedCount() + ' saved on this frame';
+    galleryCount();
     if (io) io.disconnect();
     io = 'IntersectionObserver' in window ? new IntersectionObserver(onTiles, { root: g, rootMargin: '400px 0px' }) : null;
     items.forEach(function (m) {
@@ -948,6 +1034,9 @@
     g.hidden = false;
     g.scrollTop = 0;
     updateSubbar();
+  }
+  function galleryCount() {
+    $('#gcount').textContent = lib.length + ' photo' + (lib.length === 1 ? '' : 's') + ' · ' + cachedCount() + ' saved on this frame';
   }
   function onTiles(entries) {
     entries.forEach(function (e) { if (e.isIntersecting) loadTile(e.target); else unloadTile(e.target); });
@@ -1137,6 +1226,8 @@
     albumName = name || ''; store.set('albumName', albumName);
     lib = []; reindex(); saveLib(); store.set('libAlbum', id);
     bag = []; hist = []; hIndex = -1;
+    store.set('orderPos', '');
+    if (saveAll) setSaveAll(false);
     stalled = true;                                       // show the new album's first photo as soon as it's in
     resetRound();
     lastSync = 0; store.set('lastSync', 0);
@@ -1216,6 +1307,15 @@
     albums: function () { if (albumsOpen) closeAlbums(); else { if (galleryOpen) closeGallery(); openAlbums(); } },
     closeAlbums: closeAlbums,
     refresh: function () { sync(true); bumpHide(); },
+    saveAll: function () {
+      setSaveAll(!saveAll);
+      if (saveAll) {
+        storageFull = false;
+        toast(online ? 'Downloading all ' + lib.length + ' photos…' : 'Will download when the frame is back online');
+        setTimeout(prefetch, 0);
+      }
+      bumpHide();
+    },
     sleep: goSleep,
     settings: function () { var p = $('#settings'); p.hidden = !p.hidden; if (!p.hidden) renderSettings(); bumpHide(); },
     fullscreen: function () { goFullscreen(); hideControls(); },

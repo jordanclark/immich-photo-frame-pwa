@@ -4,8 +4,9 @@
 // one owner's Immich API key. The frame shows one album at a time: by default the frame's own
 // album (e.g. the one a public upload link feeds), or any other album the owner can see (owned or
 // shared with them), picked on the frame. The proxy only exposes assets of albums the owner can see, and the
-// only writes it can do are "remove from this album", "(un)favorite" and "move to Immich's trash"
-// (recoverable for 30 days; never a permanent delete).
+// only writes it can do are "remove from this album", "(un)favorite", "rotate" (Immich's
+// non-destructive editor: the original file is untouched) and "move to Immich's trash" (recoverable
+// for 30 days; never a permanent delete).
 //
 // A frame's secret, default album and API key come either straight from config.json, or from an
 // ImmichFrame config dir (Settings.yml + api-key), so an existing ImmichFrame setup can be reused.
@@ -20,8 +21,10 @@
 //   GET    /frame/api/album/:id/cover   small cover image for the album picker
 //   GET    /frame/api/assets            album listing (images only, slim metadata)
 //   GET    /frame/api/asset/:id/preview ~1440px JPEG
+//   GET    /frame/api/asset/:id/thumb   Immich's small thumbnail (~250px WebP), for gallery tiles
 //   GET    /frame/api/asset/:id/live    Live Photo motion part (MP4), 404 if none
 //   PUT    /frame/api/asset/:id/favorite  {favorite: bool}: Immich favorite (owner's own photos only)
+//   POST   /frame/api/asset/:id/rotate  turn 90° clockwise, saved as an Immich edit (owner's own photos only)
 //   DELETE /frame/api/asset/:id         remove the asset from the album (not from Immich)
 //   DELETE /frame/api/asset/:id?delete=1  move the asset to Immich's trash (owner's own photos only)
 // The asset routes take ?album=<id>; without it they use the frame's default album.
@@ -167,7 +170,8 @@ async function listAlbum(f: Frame, albumId: string, maxAgeMs: number) {
         city: e.city || null,
         state: e.state || null,
         country: e.country || null,
-        live: a.livePhotoVideoId || null,
+        // An edited (e.g. rotated) still no longer matches its motion clip, so don't play the clip.
+        live: a.isEdited ? null : a.livePhotoVideoId || null,
         w: a.width || null,
         h: a.height || null,
         fav: !!a.isFavorite,
@@ -209,7 +213,8 @@ async function media(f: Frame, albumId: string, id: string, kind: string) {
   const item = await albumItem(f, albumId, id);
   if (!item) return json({ error: "not in album" }, 404);
   let path: string;
-  if (kind === "preview") path = `/assets/${id}/thumbnail?size=preview`;
+  if (kind === "preview") path = `/assets/${id}/thumbnail?size=preview&edited=true`;
+  else if (kind === "thumb") path = `/assets/${id}/thumbnail?size=thumbnail&edited=true`;
   else if (kind === "live") {
     if (!item.live) return json({ error: "not a live photo" }, 404);
     path = `/assets/${item.live}/video/playback`;
@@ -244,6 +249,39 @@ async function setFavorite(f: Frame, albumId: string, id: string, req: Request) 
   item.fav = fav;
   console.log(`[${f.id}] ${fav ? "favorited" : "unfavorited"} ${id}`);
   return json({ ok: true, favorite: fav });
+}
+
+// Turn a photo 90° clockwise with Immich's editor. Other edits (crop, mirror) are kept: a rotate
+// that is already the last step gets its angle bumped (and is dropped at 360°), otherwise a new
+// rotate is added at the end, so an earlier crop keeps meaning the same area.
+async function rotateAsset(f: Frame, albumId: string, id: string) {
+  const item = await albumItem(f, albumId, id);
+  if (!item) return json({ error: "not in album" }, 404);
+  const g = await immich(f, `/assets/${id}/edits`);
+  if (g.status === 400 || g.status === 403) return json({ error: "not allowed" }, 403);
+  if (!g.ok) return json({ error: `immich ${g.status}` }, 502);
+  const edits: { action: string; parameters: any }[] = ((await g.json()) as any).edits
+    .map((e: any) => ({ action: e.action, parameters: e.parameters }));
+  const last = edits[edits.length - 1];
+  let angle = 90;
+  if (last && last.action === "rotate") {
+    angle = ((Number(last.parameters.angle) || 0) + 90) % 360;
+    if (angle) last.parameters = { angle };
+    else edits.pop();
+  } else edits.push({ action: "rotate", parameters: { angle } });
+  const r = edits.length
+    ? await immich(f, `/assets/${id}/edits`, { method: "PUT", body: JSON.stringify({ edits }) })
+    : await immich(f, `/assets/${id}/edits`, { method: "DELETE" });
+  if (r.status === 403) return json({ error: "not allowed" }, 403);
+  if (r.status === 400) {
+    const msg = ((await r.json().catch(() => ({}))) as any).message;
+    console.warn(`[${f.id}] rotate ${id} refused: ${JSON.stringify(msg)}`);
+    return json({ error: "not allowed", detail: msg }, 403);
+  }
+  if (!r.ok) return json({ error: `immich ${r.status}` }, 502);
+  lists.delete(f.id + ":" + albumId);
+  console.log(`[${f.id}] rotated ${id} (now ${edits.find((e) => e.action === "rotate")?.parameters.angle ?? 0}° in Immich)`);
+  return json({ ok: true });
 }
 
 async function trashAsset(f: Frame, albumId: string, id: string) {
@@ -323,13 +361,14 @@ async function handle(req: Request): Promise<Response> {
   }
   if (api === "/albums") {
     const l = await listAlbums(f, 30_000);
-    return json({ defaultAlbum: f.albumId, items: l.items.map(({ cover, ...a }) => ({ ...a, cover: !!cover })) });
+    // cover: the cover photo's id, so frames can keep covers and notice when one changes.
+    return json({ defaultAlbum: f.albumId, items: l.items });
   }
   const c = api.match(/^\/album\/([^/]+)\/cover$/);
   if (c && UUID.test(c[1])) {
     const a = (await listAlbums(f, 5 * 60_000)).byId.get(c[1]);
     if (!a || !a.cover) return json({ error: "no cover" }, 404);
-    return proxy(f, `/assets/${a.cover}/thumbnail?size=thumbnail`);
+    return proxy(f, `/assets/${a.cover}/thumbnail?size=thumbnail&edited=true`);
   }
 
   const albumId = await albumFor(f, url);
@@ -340,10 +379,11 @@ async function handle(req: Request): Promise<Response> {
     return json({ name: f.name, ver: appVersion(), album: { id: albumId, name: al ? al.name : "", isDefault: albumId === f.albumId },
       count: l.items.length, items: l.items });
   }
-  const m = api.match(/^\/asset\/([^/]+)(?:\/(preview|live|favorite))?$/);
+  const m = api.match(/^\/asset\/([^/]+)(?:\/(preview|thumb|live|favorite|rotate))?$/);
   if (m && UUID.test(m[1])) {
     if (m[2] === "favorite" && req.method === "PUT") return setFavorite(f, albumId, m[1], req);
-    if (m[2] && m[2] !== "favorite" && req.method === "GET") return media(f, albumId, m[1], m[2]);
+    if (m[2] === "rotate" && req.method === "POST") return rotateAsset(f, albumId, m[1]);
+    if ((m[2] === "preview" || m[2] === "thumb" || m[2] === "live") && req.method === "GET") return media(f, albumId, m[1], m[2]);
     if (!m[2] && req.method === "DELETE")
       return url.searchParams.get("delete") === "1" ? trashAsset(f, albumId, m[1]) : removeFromAlbum(f, albumId, m[1]);
   }

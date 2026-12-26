@@ -14,10 +14,27 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 
 /* ---- slideshow ---- */
 #stage { position: fixed; top: 0; left: 0; right: 0; bottom: 0; overflow: hidden; }
-.slide { position: absolute; top: 0; left: 0; width: 100%; height: 100%; opacity: 0; transition: opacity var(--fade) ease-in-out; }
+/* Transitions: a new slide starts in its t-* state and animates to .show; the old one gets the same
+   t-* class plus .out. Crossfade is the base. */
+.slide { position: absolute; top: 0; left: 0; width: 100%; height: 100%; opacity: 0; will-change: opacity, transform;
+  -webkit-backface-visibility: hidden; backface-visibility: hidden;
+  transition: opacity var(--fade) ease-in-out, transform var(--fade) ease-in-out; }
 .slide.show { opacity: 1; }
-.slide.fast { transition-duration: 0.5s; }
-.slide.instant { transition: none; }
+.slide.out { opacity: 0; }
+.slide.t-drift { -webkit-transform: translateX(6%); transform: translateX(6%); }
+.slide.t-drift.show { -webkit-transform: none; transform: none; }
+.slide.t-drift.out { -webkit-transform: translateX(-6%); transform: translateX(-6%); }
+.slide.t-slide { opacity: 1; -webkit-transform: translateX(100%); transform: translateX(100%); transition: transform 1.3s cubic-bezier(0.65, 0, 0.35, 1); }
+.slide.t-slide.show { -webkit-transform: none; transform: none; }
+.slide.t-slide.out { opacity: 1; -webkit-transform: translateX(-100%); transform: translateX(-100%); }
+.slide.t-zoom { -webkit-transform: scale(0.9); transform: scale(0.9); }
+.slide.t-zoom.show { -webkit-transform: none; transform: none; }
+.slide.t-zoom.out { -webkit-transform: scale(1.1); transform: scale(1.1); }
+.slide.t-black { transition: opacity 0.8s ease-in-out 0.8s; }      /* waits for the old photo to go dark */
+.slide.t-black.out { transition-delay: 0s; }
+.slide.t-none { transition: none; }
+.slide.fast { transition-duration: 0.5s !important; transition-delay: 0s !important; }
+.slide.instant { transition: none !important; }
 .cell { position: absolute; overflow: hidden; background: #050505; }
 .cell .bg { position: absolute; top: -8%; left: -8%; width: 116%; height: 116%; object-fit: cover; filter: blur(30px) brightness(0.5) saturate(1.1); }
 .cell .kb { position: absolute; top: 0; left: 0; width: 100%; height: 100%; will-change: transform; transform-origin: 50% 50%; }
@@ -90,7 +107,13 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .info { font-size: 2vmin; opacity: 0.65; margin: 1.4vmin 0 0; line-height: 1.5; }
 
 /* ---- gallery ---- */
-#gallery, #albums { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 20; background: #0b0b0c; overflow-y: auto; touch-action: pan-y; -webkit-overflow-scrolling: touch; }
+/* The grid and album picker scroll the page itself, not a box inside it. Android apps that host the
+   frame in a pull-to-refresh view (the ImmichFrame app opens its settings that way) take every
+   downward swipe while the *page* is at the top, and a scrolling box doesn't count, so scrolling back
+   up was impossible there. */
+html.docscroll { height: auto; min-height: 100%; overflow-x: hidden; overflow-y: auto; }
+html.docscroll body { height: auto; min-height: 100%; overflow: visible; touch-action: pan-y; }
+#gallery, #albums { position: relative; z-index: 20; min-height: 100vh; background: #0b0b0c; touch-action: pan-y; }
 .ghead { position: -webkit-sticky; position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between;
   padding: 1.6vmin 2.4vmin; background: rgba(11,11,12,0.94); font-size: 2.8vmin; font-weight: 600; }
 .ghead button { font-size: 4.6vmin; width: 9vmin; height: 9vmin; min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; }
@@ -156,3 +179,6 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .menu .danger { color: #ff8a80; }
 .menu .faved { color: #f5c542; }
 .menu .faved .icon { fill: currentColor; }
+.select { font: inherit; font-size: 2.4vmin; color: #fff; background: rgba(255,255,255,0.12); border: 0; border-radius: 1vmin;
+  padding: 0.9vmin 1.6vmin; min-height: 36px; margin-left: 1.5vmin; }
+.select option { color: #111; background: #fff; }

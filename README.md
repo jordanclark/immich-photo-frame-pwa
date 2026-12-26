@@ -71,18 +71,21 @@ The frame is a good place to tidy up a photo library: you see every photo eventu
 ### Grid view
 
 Pinch, or tap the grid button, to see the whole album. Tap a photo to jump to it. Hold a photo (or
-right-click it) for a menu: **Favorite**, **Remove from album** or **Delete photo**. Favorites show a
-small ★ on their tile.
+right-click it) for a menu: **Favorite**, **Rotate right**, **Remove from album** or **Delete photo**.
+Favorites show a small ★ on their tile. Rotating is saved in Immich as an edit (the original file is
+untouched, and Immich's editor can undo it); the menu stays open, so tap again to keep turning.
 
 ![The grid view](docs/screenshots/gallery.jpg)
 
 ### Settings
 
-![Settings: Live Photos, motion, collages, speed and end-of-album behaviour](docs/screenshots/settings.jpg)
+![Settings: transition, Live Photos, collages, speed and end-of-album behaviour](docs/screenshots/settings.jpg)
 
 Settings cover:
+- the transition between photos: Ken Burns (the default: a crossfade plus a slow pan and zoom),
+  crossfade, drift, slide, zoom, fade through black, none (a straight cut), or random;
 - Live Photos and their sound;
-- Ken Burns motion and collages;
+- collages;
 - random order, or by date (oldest first);
 - how long each photo shows;
 - what happens when the album ends: repeat it, go to the next album, or pick a random one;
@@ -105,7 +108,9 @@ points to example.com.</sub>
   - New uploads move to the front of the queue.
   - Photos removed from the album are dropped.
   - Edited photos are re-fetched.
-- **Slideshow.** Slow crossfades, Ken Burns pan and zoom, and a blurred fill behind photos that don't
+- **Slideshow.** A choice of transitions (Ken Burns pan and zoom, crossfade, drift, slide, zoom,
+  fade through black, none, or a random mix; only opacity and transform are animated, so cheap frames stay
+  smooth), and a blurred fill behind photos that don't
   match the screen shape. Portrait photos on a landscape screen are paired side by side, with a
   three-photo collage now and then.
 - **Captions** show the photo's date and place (city, state or country) from EXIF. There's no clock.
@@ -120,16 +125,24 @@ points to example.com.</sub>
     trash, where it can be restored for 30 days, and only works for the photo's owner. Removals
     made offline are queued;
   - gallery, albums, refresh, sleep (the gallery and album views keep a smaller version of the bar);
-  - settings for speed, motion, collages and Live Photos.
+  - settings for the transition, speed, collages and Live Photos.
 - **Upload QR.** Tapping also shows a QR code for an upload link, such as an
   [Immich Public Proxy](https://github.com/alangrainger/immich-public-proxy) upload share, so anyone
   standing at the frame can add photos.
 - **Gallery.** Pinch, or tap the grid button, to browse the whole album. Tap a photo to jump to it.
-  - Hold a photo (or right-click it) for Favorite / Remove from album / Delete photo. The menu is
-    the confirmation, so these act right away (a deleted photo can still be restored from Immich's
-    trash for 30 days). Favorites have a ★ on their tile.
+  - Hold a photo (or right-click it) for Favorite / Rotate right / Remove from album / Delete photo.
+    The menu is the confirmation, so these act right away (a deleted photo can still be restored
+    from Immich's trash for 30 days). Favorites have a ★ on their tile.
+  - Rotate right is saved with Immich's editor (non-destructive). The frame turns its own copy at
+    once and picks up Immich's version on the next sync. A rotated Live Photo stops playing its clip,
+    since the clip isn't rotated.
   - Tiles use small thumbnails the browser makes from the downloaded photos.
-  - Photos not downloaded yet load as they scroll into view.
+  - Photos not downloaded yet show Immich's own small thumbnail (about 20 KB) as they scroll into
+    view, so browsing doesn't download and shrink full-size photos.
+- **Back to the slideshow** by itself after 2 minutes without a touch in the grid or album picker.
+- **Works inside pull-to-refresh hosts.** The grid and album picker scroll the page itself, so an
+  Android app that opens its own menu on a downward swipe at the top of the page (the ImmichFrame app
+  does) only gets that swipe when you really are at the top.
 - **Album picker.** The frame shows its default album, but can switch to any album the owner can see,
   including albums shared with them.
   - The picker groups albums by year, with the frame's own album and its upload QR first.
@@ -138,7 +151,7 @@ points to example.com.</sub>
   - ← → previous/next, and space pauses.
   - ↑ opens the gallery and then the album picker, and ↓ goes back.
   - In those views, ← → move the selection, Enter opens it and Esc closes. In the gallery, Delete
-    (or m) opens the menu for the selected photo, and f in the menu favorites it.
+    (or m) opens the menu for the selected photo; in the menu, f favorites it and r rotates it.
   - f favorites, Delete or Backspace opens the remove dialog, r refreshes and s sleeps (any key
     wakes it).
   - g toggles the gallery and a toggles the albums.
@@ -155,8 +168,8 @@ frame (browser / WebView)  ──HTTPS──>  this server (Bun)  ──>  Immic
 
 Each frame has a **secret**. The server maps it to one Immich user's API key and a default album,
 and the API key never reaches the frame. The server only exposes albums that user can see, and the
-only changes it can make are removing a photo from the album, (un)favoriting it, and moving it to
-Immich's trash. Nothing is ever deleted permanently.
+only changes it can make are removing a photo from the album, (un)favoriting it, rotating it (as an
+Immich edit), and moving it to Immich's trash. Nothing is ever deleted permanently.
 
 Routes, all under `/frame` by default (`FRAME_VIEWER_BASE`):
 
@@ -165,8 +178,10 @@ Routes, all under `/frame` by default (`FRAME_VIEWER_BASE`):
 | `GET /frame/` | the PWA (no auth) |
 | `GET /frame/api/assets?album=` | album listing (images only, small metadata) |
 | `GET /frame/api/asset/:id/preview` | Immich "preview" size JPEG (~1440 px) |
+| `GET /frame/api/asset/:id/thumb` | Immich "thumbnail" size (~250 px), for gallery tiles |
 | `GET /frame/api/asset/:id/live` | Live Photo motion clip |
 | `PUT /frame/api/asset/:id/favorite` | `{"favorite": true}` |
+| `POST /frame/api/asset/:id/rotate` | turn 90° clockwise (Immich edit) |
 | `DELETE /frame/api/asset/:id?album=` | remove from album (`&delete=1`: move to Immich's trash) |
 | `GET /frame/api/albums`, `/album/:id/cover` | album picker |
 | `GET /frame/api/qr.svg`, `/config`, `/ping` | upload QR, frame info, connectivity check |
@@ -180,8 +195,10 @@ The frame sends its secret as `Authorization: Bearer …`. It reads the secret f
 
 In Immich, sign in as the user whose albums the frame shows and create an API key with:
 
-`album.read`, `asset.read`, `asset.view`, `albumAsset.delete`, `asset.update` and `asset.delete`.
-The last three are only needed for remove from album, favorite and delete respectively.
+`album.read`, `asset.read`, `asset.view`, `albumAsset.delete`, `asset.update`, `asset.delete`,
+`asset.edit.get`, `asset.edit.create` and `asset.edit.delete`. Everything after `asset.view` is only
+needed for remove from album, favorite, delete and rotate respectively. Rotate needs an Immich
+version with the built-in photo editor (the `/assets/:id/edits` API, present in Immich 3.x).
 
 ### 2. Config
 

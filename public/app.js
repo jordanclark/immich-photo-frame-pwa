@@ -20,8 +20,9 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.3.0';
+  var VERSION = '1.8.0';
   var PHOTO_CACHE = 'frame-photos-v1';
+  var COVER_CACHE = 'frame-covers-v1';   // album picker covers: kept across album switches
   var AHEAD = 10;   // photos kept downloaded ahead of the slideshow
   var MEM_CACHE_BYTES = 80 * 1024 * 1024;   // in-memory photo cache cap when there's no Cache API
   var SYNC_EVERY_MS = 15 * 60 * 1000;
@@ -53,11 +54,36 @@
     set: function (k, v) { try { localStorage.setItem('frame.' + k, JSON.stringify(v)); } catch (e) { /* full or blocked */ } }
   };
 
-  var defaults = { live: true, sound: false, motion: true, collage: true, shuffle: true, interval: 30, endMode: 'repeat' };
+  var defaults = { live: true, sound: false, collage: true, shuffle: true, interval: 30, endMode: 'repeat', transition: 'kenburns' };
+  // How the slideshow moves from one photo to the next (taps and swipes always switch instantly).
+  // Only opacity and transform are animated, which the frames' GPU handles smoothly.
+  // Ken Burns is a crossfade plus a slow pan and zoom while each photo shows.
+  var TRANSITIONS = [['kenburns', 'Ken Burns'], ['fade', 'Crossfade'], ['drift', 'Drift'], ['slide', 'Slide'], ['zoom', 'Zoom'], ['black', 'Fade through black'], ['none', 'None'], ['random', 'Random']];
   var END_MODES = [['repeat', 'Repeat'], ['next', 'Next album'], ['random', 'Random album']];
   var settings = Object.assign({}, defaults, store.get('settings', {}));
+  // Before 1.5 Ken Burns was its own "Motion" switch next to the transition: fold it in.
+  if ('motion' in settings) {
+    if (settings.motion !== false && (!settings.transition || settings.transition === 'fade')) settings.transition = 'kenburns';
+    else if (settings.motion === false && settings.transition === 'kenburns') settings.transition = 'fade';
+    delete settings.motion;
+    store.set('settings', settings);
+  }
   function saveSettings() { store.set('settings', settings); }
   function liveOn() { return settings.live && hevcOk; }
+  var lastTransition = null;
+  function pickTransition() {
+    var t = settings.transition, ids = TRANSITIONS.map(function (x) { return x[0]; }).filter(function (x) { return x !== 'random'; });
+    if (t === 'random') {
+      ids = ids.filter(function (x) { return x !== 'none'; });   // a random hard cut would look like a glitch
+      var opts = ids.filter(function (x) { return x !== lastTransition; });
+      t = opts[Math.floor(Math.random() * opts.length)];
+    } else if (ids.indexOf(t) < 0) t = 'fade';
+    lastTransition = t;
+    return t;
+  }
+  function setTransition(node, t) {
+    node.className = node.className.replace(/(^|\s)t-\w+/g, '') + ' t-' + t;
+  }
 
   // Inside an Android WebView (e.g. the ImmichFrame app) a page reload is a navigation, which the
   // host app may hand to the browser; there the viewer swaps in new code without navigating.
@@ -165,12 +191,65 @@
     });
   }
   function dropBlobs(id) {
+    forgetThumb(id);
     return photoCache().then(function (c) { return Promise.all([c.delete(ck('preview', id)), c.delete(ck('thumb', id)), c.delete(ck('live', id))]); });
+  }
+
+  // ---------- thumbnails in memory ----------
+  // Reading a thumbnail back from the Cache API takes ~80 ms on a frame, so a grid of 30 tiles took
+  // seconds to fill every time it opened. Thumbnails once read stay in memory as object URLs (capped,
+  // least recently used go first), and the grid's first screens are read ahead in the background.
+  var THUMB_MEM_BYTES = 24 * 1024 * 1024, WARM_TILES = 60;
+  var thumbMem = new Map(), thumbMemBytes = 0;
+  function memThumb(id) {
+    var e = thumbMem.get(id);
+    if (!e) return null;
+    thumbMem.delete(id); thumbMem.set(id, e);
+    return e.url;
+  }
+  function keepThumb(id, blob) {
+    forgetThumb(id);
+    var e = { url: URL.createObjectURL(blob), size: blob.size || 0 };
+    thumbMem.set(id, e); thumbMemBytes += e.size;
+    var it = thumbMem.keys();
+    while (thumbMemBytes > THUMB_MEM_BYTES && thumbMem.size > 1) forgetThumb(it.next().value);
+    return e.url;
+  }
+  function forgetThumb(id) {
+    var e = thumbMem.get(id);
+    if (!e) return;
+    thumbMem.delete(id); thumbMemBytes -= e.size;
+    URL.revokeObjectURL(e.url);
+  }
+  function forgetAllThumbs() {
+    thumbMem.forEach(function (e) { URL.revokeObjectURL(e.url); });
+    thumbMem.clear(); thumbMemBytes = 0;
+  }
+  // The grid's order: newest first.
+  function galleryOrder() { return lib.slice().sort(function (a, b) { return (b.date || '').localeCompare(a.date || ''); }); }
+  // Read the grid's first screens into memory while the slideshow runs: saved thumbnails, or Immich's
+  // small ones for photos not downloaded yet. Never decodes or downloads full photos.
+  var warming = false;
+  async function warmThumbs() {
+    if (warming || dead) return;
+    warming = true;
+    try {
+      var ids = galleryOrder().slice(0, WARM_TILES).map(function (m) { return m.id; });
+      for (var i = 0; i < ids.length; i++) {
+        if (galleryOpen || dead) break;                   // the grid loads its own tiles
+        var id = ids[i];
+        if (thumbMem.has(id) || !libById[id]) continue;
+        var b = await cachedBlob('thumb', id);
+        if (!b && !isCached(id) && online) b = await serverThumb(id);
+        if (b && libById[id] && !thumbMem.has(id)) keepThumb(id, b);
+        await sleepMs(40);
+      }
+    } catch (e) { /* best effort */ } finally { warming = false; }
   }
 
   // Decode a downloaded photo once: its aspect ratio, plus a small JPEG thumbnail made in the
   // browser so the gallery doesn't have to decode dozens of full-size photos on a slow frame.
-  var THUMB = 480;
+  var THUMB = 320;   // grid tiles are ~270 px on a 1080p frame; fewer pixels decode faster
   function analyze(blob) {
     return new Promise(function (resolve) {
       var url = URL.createObjectURL(blob);
@@ -228,6 +307,7 @@
         if (libById[id] !== m) return false;              // removed, or album switched, meanwhile
         await putBlob('preview', id, blob, 'image/jpeg');
         if (info.thumb) await putBlob('thumb', id, info.thumb, 'image/jpeg');
+        forgetThumb(id);                                  // the sharper own thumbnail from now on
         m.a = info.a; m.c = true; saveLib();
         onCached(id);
       }
@@ -404,6 +484,7 @@
       saveLib();
 
       lastSync = Date.now(); store.set('lastSync', lastSync);
+      setTimeout(warmThumbs, 3000);
       if (manual) toast(added || removed ? summary(added, removed) : 'Up to date · ' + lib.length + ' photos');
       else if (added) toast(summary(added, removed));
       setTimeout(prefetch, 0);
@@ -684,20 +765,31 @@
     if (!node) { if (cachedCount()) timer = setTimeout(function () { next(); }, 300); else stalled = true; updateEmpty(); return; }
     stalled = false;
     sl = { ids: node._ids };
+    var old = currentEl;
+    // The very first photo (and one picked by hand) just fades in; the old photo leaves the same way
+    // the new one arrives. Ken Burns moves the photo whichever way it arrived.
+    var tr = old && mode !== 'instant' ? pickTransition() : null;
+    var motion = tr ? tr === 'kenburns' : settings.transition === 'kenburns';
+    if (!tr || tr === 'kenburns') tr = 'fade';
+    setTransition(node, tr);
     if (mode) node.classList.add(mode);
     stage.appendChild(node);
     void node.offsetWidth;
     node.classList.add('show');
-    var old = currentEl;
     currentEl = node; currentSlide = sl;
     if (old) {
       if (mode === 'instant') disposeSlide(old);
-      else { if (mode) old.classList.add(mode); old.classList.remove('show'); setTimeout(function () { disposeSlide(old); }, FADE_MS + 400); }
+      else {
+        if (mode) old.classList.add(mode);
+        setTransition(old, tr);
+        old.classList.remove('show'); old.classList.add('out');
+        setTimeout(function () { disposeSlide(old); }, FADE_MS + 400);
+      }
     }
     // Later slides crossfade out of this one at the normal pace.
     if (mode) setTimeout(function () { node.classList.remove(mode); }, mode === 'fast' ? 600 : 60);
     animations = [];
-    if (settings.motion) node._kbs.forEach(function (k) { var a = kenBurns(k); if (a) animations.push(a); });
+    if (motion) node._kbs.forEach(function (k) { var a = kenBurns(k); if (a) animations.push(a); });
     if (paused) animations.forEach(function (a) { a.pause(); });
     if (push !== false) {
       hist = hist.slice(0, hIndex + 1);
@@ -846,6 +938,9 @@
       b.setAttribute('data-interval', s);
       seg.appendChild(b);
     });
+    var ts = $('#transitionSel');
+    if (!ts.options.length) TRANSITIONS.forEach(function (t) { var o = el('option'); o.value = t[0]; o.textContent = t[1]; ts.appendChild(o); });
+    if (ts.value !== settings.transition) ts.value = settings.transition;
     var es = $('#endSeg');
     es.innerHTML = '';
     END_MODES.forEach(function (m) {
@@ -879,7 +974,7 @@
     saveSettings();
     renderSettings();
     if (k === 'live') { if (settings.live) setTimeout(prefetch, 0); else sync(false); }
-    if (k === 'collage' || k === 'motion') { hist = hist.slice(0, hIndex + 1); }
+    if (k === 'collage') { hist = hist.slice(0, hIndex + 1); }
     if (k === 'shuffle') {
       // Start the new order now (date order from the oldest photo), and download what's next in it.
       hist = hist.slice(0, hIndex + 1);
@@ -912,6 +1007,56 @@
       else toast((e && e.msg) || 'Couldn’t change the favorite');
     } finally { favBusy = false; }
     if (controlsOpen) bumpHide();
+  }
+
+  // ---------- rotate ----------
+  // Saved in Immich as an edit (the original file is untouched). The frame turns its own copies
+  // right away and fetches Immich's version on the next sync. Taps run one after another.
+  var rotating = Promise.resolve();
+  function rotatePhoto(id) { rotating = rotating.then(function () { return rotateOnce(id); }); }
+  async function rotateOnce(id) {
+    var m = libById[id];
+    if (!m) return;
+    try {
+      var r = await api(aq('asset/' + id + '/rotate'), { method: 'POST' });
+      setOnline(true);
+      if (r.status === 403) { toast('Only the person who added this photo can rotate it'); return; }
+      if (!r.ok) { toast('Couldn’t rotate this photo'); return; }
+    } catch (e) {
+      if (e && e.offline) { setOnline(false); toast('Rotating needs an internet connection'); }
+      else toast('Couldn’t rotate this photo');
+      return;
+    }
+    if (libById[id] !== m) return;
+    m.v = '';                                             // next sync re-downloads Immich's rotated version
+    if (m.live) { m.live = null; m.hasLive = false; photoCache().then(function (c) { c.delete(ck('live', id)); }); }
+    var pb = await cachedBlob('preview', id);
+    var rb = pb && await rotateBlob(pb);
+    if (rb && libById[id] === m) {
+      var info = await analyze(rb);
+      await putBlob('preview', id, rb, 'image/jpeg');
+      if (info) { m.a = info.a; if (info.thumb) await putBlob('thumb', id, info.thumb, 'image/jpeg'); }
+    }
+    saveLib();
+    refreshTile(id);
+    toast('Rotated · saved to Immich');
+  }
+  function rotateBlob(blob) {
+    return new Promise(function (resolve) {
+      var url = URL.createObjectURL(blob), img = new Image();
+      img.onload = function () {
+        try {
+          var c = document.createElement('canvas');
+          c.width = img.naturalHeight; c.height = img.naturalWidth;
+          var g = c.getContext('2d');
+          g.translate(c.width, 0); g.rotate(Math.PI / 2);
+          g.drawImage(img, 0, 0);
+          c.toBlob(function (b) { URL.revokeObjectURL(url); resolve(b); }, 'image/jpeg', 0.92);
+        } catch (e) { URL.revokeObjectURL(url); resolve(null); }
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); resolve(null); };
+      img.src = url;
+    });
   }
 
   // ---------- trash ----------
@@ -1022,23 +1167,59 @@
     clearTimeout(timer);
     var g = $('#gallery'), grid = $('#grid');
     grid.innerHTML = '';
-    var items = lib.slice().sort(function (a, b) { return (b.date || '').localeCompare(a.date || ''); });
+    var items = galleryOrder();
     galleryCount();
     if (io) io.disconnect();
-    io = 'IntersectionObserver' in window ? new IntersectionObserver(onTiles, { root: g, rootMargin: '400px 0px' }) : null;
-    items.forEach(function (m) {
-      var t = el('div', 'tile');
-      t.setAttribute('data-id', m.id);
-      var img = el('img'); img.alt = ''; img.decoding = 'async';
-      img.onload = function () { img.classList.add('ok'); };
-      t.appendChild(img);
-      if (m.fav) tileStar(t, true);
-      grid.appendChild(t);
-      if (io) io.observe(t); else loadTile(t);
-    });
+    io = 'IntersectionObserver' in window ? new IntersectionObserver(onTiles, { root: null, rootMargin: '400px 0px' }) : null;
+    docScroll(true);
+    // Only the first screen of tiles is built (and drawn from memory) right away; the rest are
+    // added in batches afterwards, so a big album doesn't hold up the first screen.
+    var first = firstScreenTiles(), token = ++galleryToken;
+    function addTiles(from, to) {
+      var frag = document.createDocumentFragment(), made = [];
+      for (var i = from; i < to; i++) {
+        var m = items[i];
+        var t = el('div', 'tile');
+        t.setAttribute('data-id', m.id);
+        var img = el('img'); img.alt = ''; img.decoding = 'async';
+        img.onload = function () { this.classList.add('ok'); };
+        var u = i < first && memThumb(m.id);
+        if (u) { galleryUrls[m.id] = u; img.src = u; }
+        t.appendChild(img);
+        if (m.fav) tileStar(t, true);
+        frag.appendChild(t);
+        made.push(t);
+      }
+      grid.appendChild(frag);
+      made.forEach(function (t) { if (io) io.observe(t); else loadTile(t); });
+    }
+    addTiles(0, Math.min(first, items.length));
+    (function more(from) {
+      if (from >= items.length) return;
+      setTimeout(function () {
+        if (!galleryOpen || token !== galleryToken) return;
+        var to = Math.min(items.length, from + 120);
+        addTiles(from, to);
+        more(to);
+      }, 60);
+    })(first);
     g.hidden = false;
-    g.scrollTop = 0;
+    window.scrollTo(0, 0);
     updateSubbar();
+    bumpIdle();
+  }
+  // The grid and album picker scroll the page itself (see app.css: pull-to-refresh hosts).
+  function docScroll(on) {
+    document.documentElement.classList.toggle('docscroll', on);
+    if (!on) window.scrollTo(0, 0);
+  }
+  var galleryToken = 0;
+  // How many tiles fill the screen (the grid's columns are at least 24vmin wide, plus 4 px gaps).
+  function firstScreenTiles() {
+    var vmin = Math.min(window.innerWidth, window.innerHeight) / 100;
+    var cols = Math.max(1, Math.floor((window.innerWidth - 4) / (24 * vmin + 4)));
+    var tile = (window.innerWidth - 4) / cols;
+    return cols * (Math.ceil(window.innerHeight / tile) + 1);
   }
   function galleryCount() {
     $('#gcount').textContent = lib.length + ' photo' + (lib.length === 1 ? '' : 's') + ' · ' + cachedCount() + ' saved on this frame · hold a photo for options';
@@ -1059,14 +1240,20 @@
     var t = galleryOpen && $('#grid .tile[data-id="' + id + '"]');
     if (t) tileStar(t, !!(libById[id] && libById[id].fav));
   }
+  function refreshTile(id) {
+    forgetThumb(id);
+    var t = galleryOpen && $('#grid .tile[data-id="' + id + '"]');
+    if (!t) return;
+    delete galleryUrls[id];
+    loadTile(t);
+  }
   // A photo removed or deleted from the gallery's menu: take its tile out.
   function removeTile(id) {
     if (!galleryOpen) return;
     var t = $('#grid .tile[data-id="' + id + '"]');
     if (!t) return;
     if (io) io.unobserve(t);
-    var u = galleryUrls[id];
-    if (u && u !== 'loading') URL.revokeObjectURL(u);
+    forgetThumb(id);
     delete galleryUrls[id];
     t.parentNode.removeChild(t);
     galleryCount();
@@ -1141,18 +1328,21 @@
   function onTiles(entries) {
     entries.forEach(function (e) { if (e.isIntersecting) loadTile(e.target); else unloadTile(e.target); });
   }
-  // Tiles load three at a time from the small thumbnails. Photos not downloaded yet are fetched
-  // (online only); photos cached before thumbnails existed get one made on first view.
-  var tileQueue = [], tileActive = 0;
+  // Tiles load a few at a time from small thumbnails: the one the frame made when it downloaded the
+  // photo, or, for photos not downloaded yet, Immich's own (~20 KB instead of a ~450 KB preview the
+  // frame would have to decode and shrink). Photos cached before thumbnails existed get one made on first view.
+  var tileQueue = [], tileActive = 0, TILE_JOBS = 6;
   function loadTile(t) {
     var id = t.getAttribute('data-id');
     if (galleryUrls[id]) return;
+    var u = memThumb(id);
+    if (u) { galleryUrls[id] = u; t.classList.remove('off'); t.firstChild.src = u; return; }
     galleryUrls[id] = 'loading';
     tileQueue.push(t);
     pumpTiles();
   }
   function pumpTiles() {
-    while (tileActive < 3 && tileQueue.length) {
+    while (tileActive < TILE_JOBS && tileQueue.length) {
       var t = tileQueue.shift(), id = t.getAttribute('data-id');
       if (galleryUrls[id] !== 'loading') continue;       // scrolled away before its turn
       tileActive++;
@@ -1165,9 +1355,7 @@
     try {
       var tb = await cachedBlob('thumb', id);
       if (tb) return tb;
-      if (!isCached(id) && !(online && await ensureCached(id))) return null;
-      tb = await cachedBlob('thumb', id);
-      if (tb) return tb;
+      if (!isCached(id)) return online ? await serverThumb(id) : null;
       var pb = await cachedBlob('preview', id);
       if (!pb) return null;
       var info = await analyze(pb);
@@ -1175,11 +1363,28 @@
       return pb;
     } catch (e) { return null; }
   }
+  // Immich's thumbnail for a photo not downloaded yet. It's kept (tiny), but the photo still counts
+  // as not saved; downloading the photo later replaces it with the frame's own, sharper thumbnail.
+  async function serverThumb(id) {
+    var m = libById[id];
+    try {
+      var r = await api(aq('asset/' + id + '/thumb'), { timeout: 30000 });
+      setOnline(true);
+      if (!r.ok) return null;
+      var b = await r.blob();
+      if (libById[id] !== m || m.c) return b;             // downloaded meanwhile: its own thumb wins
+      await putBlob('thumb', id, b, 'image/webp');
+      return b;
+    } catch (e) {
+      if (e && e.offline) setOnline(false);
+      return null;
+    }
+  }
   function showTile(t, id, b) {
     if (!galleryOpen || galleryUrls[id] !== 'loading') return;
     if (!b) { delete galleryUrls[id]; t.classList.add('off'); return; }
     t.classList.remove('off');
-    galleryUrls[id] = URL.createObjectURL(b);
+    galleryUrls[id] = keepThumb(id, b);
     t.firstChild.src = galleryUrls[id];
   }
   function unloadTile(t) {
@@ -1187,7 +1392,7 @@
     var u = galleryUrls[id];
     if (!u) return;
     delete galleryUrls[id];
-    if (u !== 'loading') { t.firstChild.classList.remove('ok'); t.firstChild.removeAttribute('src'); URL.revokeObjectURL(u); }
+    if (u !== 'loading') { t.firstChild.classList.remove('ok'); t.firstChild.removeAttribute('src'); }   // the URL stays in memory
   }
   var closingGallery = false;
   async function closeGallery(openId) {
@@ -1205,37 +1410,52 @@
     closingGallery = false;
     galleryOpen = false;
     if (io) { io.disconnect(); io = null; }
-    Object.keys(galleryUrls).forEach(function (id) { if (galleryUrls[id] !== 'loading') URL.revokeObjectURL(galleryUrls[id]); });
-    galleryUrls = {}; tileQueue = [];
+    galleryUrls = {}; tileQueue = [];                    // thumbnails stay in memory for next time
     $('#grid').innerHTML = '';
     $('#gallery').hidden = true;
+    if (!albumsOpen) docScroll(false);
     updateSubbar();
     schedule();
   }
 
   // ---------- albums ----------
-  var switching = false, albumsOpen = false, albumUrls = [], aio = null;
+  var switching = false, albumsOpen = false, aio = null;
 
   function updateQrText() {
     $('#qrText').textContent = albumId && defaultName ? 'Scan to add photos to “' + defaultName + '”' : 'Scan to add photos';
   }
 
+  // The album list is remembered, so the picker opens straight away; it's refreshed in the background
+  // and redrawn only if something changed.
   async function openAlbums() {
     hideControls();
     var list = $('#albumList');
-    list.innerHTML = '<p class="amsg">Loading albums…</p>';
+    var saved = store.get('albumsCache', null), shown = '';
     albumsOpen = true;
+    docScroll(true);
     $('#albums').hidden = false;
+    window.scrollTo(0, 0);
     updateSubbar();
+    bumpIdle();
     clearTimeout(timer);
+    if (saved && saved.items) { renderAlbums(saved); shown = JSON.stringify(saved); }
+    else list.innerHTML = '<p class="amsg">Loading albums…</p>';
     var d;
     try { d = await (await api('albums')).json(); setOnline(true); }
     catch (e) {
       if (e.offline) setOnline(false);
-      list.innerHTML = '<p class="amsg">Albums need an internet connection. The frame keeps showing its saved photos.</p>';
+      if (!shown && albumsOpen) list.innerHTML = '<p class="amsg">Albums need an internet connection. The frame keeps showing its saved photos.</p>';
       return;
     }
-    if (!albumsOpen) return;
+    store.set('albumsCache', d);
+    pruneCovers(d);
+    if (!albumsOpen || JSON.stringify(d) === shown) return;
+    var top = window.pageYOffset;
+    renderAlbums(d);
+    window.scrollTo(0, top);
+  }
+  function renderAlbums(d) {
+    var list = $('#albumList');
     list.innerHTML = '';
     var current = albumId || d.defaultAlbum;
     // The frame's own album first; then the rest by year of their newest photo (newest first),
@@ -1254,7 +1474,7 @@
     if (aio) aio.disconnect();
     aio = 'IntersectionObserver' in window ? new IntersectionObserver(function (es) {
       es.forEach(function (e) { if (e.isIntersecting) { aio.unobserve(e.target); loadCover(e.target); } });
-    }, { root: $('#albums'), rootMargin: '300px 0px' }) : null;
+    }, { root: null, rootMargin: '300px 0px' }) : null;
     groups.forEach(function (g) {
       var h = el('h3', 'ayear'); h.textContent = g.title; list.appendChild(h);
       g.items.forEach(function (a) { list.appendChild(albumCard(a, a.id === d.defaultAlbum, a.id === current)); });
@@ -1278,6 +1498,7 @@
     if (isDefault) store.set('defaultAlbumId', a.id);
     var b = el('button', 'acard' + (isCurrent ? ' cur' : ''));
     b.setAttribute('data-album', a.id);
+    if (a.cover) b.setAttribute('data-cover', a.cover === true ? '' : a.cover);
     var cov = el('div', 'acover');
     var img = el('img'); img.alt = '';
     img.onload = function () { img.classList.add('ok'); };
@@ -1290,11 +1511,47 @@
     if (a.cover) { if (aio) aio.observe(b); else loadCover(b); }
     return b;
   }
+  // Covers are saved on the frame (keyed by album and cover photo, so a new cover is fetched) and
+  // kept in memory once shown.
+  var coverMem = {};
+  function coverKey(id, cover) { return ROOT + 'cache/cover/' + id + '/' + cover; }
+  function coverCache() {
+    if (typeof caches === 'undefined') return Promise.resolve(null);
+    return caches.open(COVER_CACHE).catch(function () { return null; });
+  }
   function loadCover(card) {
-    var id = card.getAttribute('data-album'), img = card.querySelector('img');
-    api('album/' + id + '/cover').then(function (r) { return r.ok ? r.blob() : null; }).then(function (bl) {
-      if (!bl || !albumsOpen) return;
-      var u = URL.createObjectURL(bl); albumUrls.push(u); img.src = u;
+    var id = card.getAttribute('data-album'), cover = card.getAttribute('data-cover') || '', img = card.querySelector('img');
+    var k = coverKey(id, cover), mem = coverMem[k], cc = null;
+    if (mem) { img.src = mem; return; }
+    coverCache().then(function (c) {
+      cc = cover ? c : null;                              // an old server gives no cover id: don't save
+      return cc ? cc.match(k) : null;
+    }).then(function (hit) {
+      if (hit) return hit.blob();
+      return api('album/' + id + '/cover').then(function (r) {
+        if (!r.ok) return null;
+        return r.blob().then(function (bl) {
+          if (cc) cc.put(k, new Response(bl, { headers: { 'content-type': bl.type || 'image/webp' } })).catch(function () {});
+          return bl;
+        });
+      });
+    }).then(function (bl) {
+      if (!bl) return;
+      if (!coverMem[k]) coverMem[k] = URL.createObjectURL(bl);
+      if (albumsOpen) img.src = coverMem[k];
+    }).catch(function () {});
+  }
+  // Forget saved covers of albums that are gone or have a new cover.
+  function pruneCovers(d) {
+    var want = {};
+    d.items.forEach(function (a) { if (a.cover && a.cover !== true) want[coverKey(a.id, a.cover)] = true; });
+    coverCache().then(function (c) {
+      if (!c) return;
+      return c.keys().then(function (reqs) {
+        reqs.forEach(function (r) {
+          if (!want[r.url]) { c.delete(r); if (coverMem[r.url]) { URL.revokeObjectURL(coverMem[r.url]); delete coverMem[r.url]; } }
+        });
+      });
     }).catch(function () {});
   }
 
@@ -1305,16 +1562,17 @@
     if (aio) { aio.disconnect(); aio = null; }
     $('#albums').hidden = true;
     $('#albumList').innerHTML = '';
-    albumUrls.forEach(function (u) { URL.revokeObjectURL(u); });
-    albumUrls = [];
+    if (!galleryOpen) docScroll(false);
     if (!quiet) schedule();
   }
 
   async function pickAlbum(id, name) {
     var d = store.get('defaultAlbumId', null);
     var target = id === d ? null : id;
+    if (target === albumId) { closeAlbums(); return; }
+    try { await api('ping', { timeout: 8000 }); setOnline(true); }
+    catch (e) { setOnline(false); toast('Switching albums needs an internet connection'); return; }
     closeAlbums();
-    if (target === albumId) return;
     await switchAlbum(target, name);
   }
 
@@ -1322,6 +1580,7 @@
   async function switchAlbum(id, name) {
     try { await flushPending(); } catch (e) { /* offline: those removals are dropped with the old album */ }
     pending = []; savePending();
+    forgetAllThumbs();
     switching = true;
     albumId = id; store.set('album', id);
     albumName = name || ''; store.set('albumName', albumName);
@@ -1384,6 +1643,23 @@
     if (!galleryOpen && !albumsOpen && !controlsOpen) $('#settings').hidden = true;
   }
 
+  // ---------- back to the slideshow ----------
+  // A frame left on the grid or the album picker goes back to the slideshow after 2 minutes untouched.
+  var IDLE_RETURN_MS = 2 * 60 * 1000, idleTimer = null;
+  function bumpIdle() {
+    clearTimeout(idleTimer);
+    if (galleryOpen || albumsOpen) idleTimer = setTimeout(backToSlideshow, IDLE_RETURN_MS);
+  }
+  function backToSlideshow() {
+    if (dead || (!galleryOpen && !albumsOpen)) return;
+    closeMenu();
+    $('#settings').hidden = true;
+    if (galleryOpen) closeGallery(); else closeAlbums();
+  }
+  ['touchstart', 'pointerdown', 'keydown', 'wheel', 'scroll'].forEach(function (ev) {
+    document.addEventListener(ev, function () { if (galleryOpen || albumsOpen) bumpIdle(); }, { capture: true, passive: true });
+  });
+
   // ---------- empty / login ----------
   function updateEmpty() {
     var empty = !lib.length && !!key && !switching;
@@ -1422,6 +1698,7 @@
     fullscreen: function () { goFullscreen(); hideControls(); },
     closeGallery: function () { closeGallery(); },
     menuFav: menuAct(function (id) { toggleFav(id); }),
+    menuRotate: function () { if (menuId) rotatePhoto(menuId); },   // the menu stays open: tap again to keep turning
     menuRemove: menuAct(function (id) { doTrash(false, id); }),
     menuDelete: menuAct(function (id) { doTrash(true, id); }),
     cancelTrash: closeConfirm,
@@ -1457,6 +1734,9 @@
     if (t.closest && t.closest('#empty') && key) { showControls(); return; }
   });
   $('#keyInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') actions.saveKey(); });
+  $('#transitionSel').addEventListener('change', function (e) {
+    settings.transition = e.target.value; saveSettings(); lastTransition = null; bumpHide();
+  });
 
   function dist(ts) { var dx = ts[0].clientX - ts[1].clientX, dy = ts[0].clientY - ts[1].clientY; return Math.sqrt(dx * dx + dy * dy); }
 
@@ -1524,7 +1804,7 @@
   // space pause, f favorite, Delete/Backspace remove…, r refresh, s sleep, g gallery, a albums, Esc close.
   document.addEventListener('keydown', function (e) {
     if (dead) return;
-    if (e.target && e.target.tagName === 'INPUT') return;
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     var k = e.key && e.key.length === 1 ? e.key.toLowerCase() : e.key;
     if (sleeping) { e.preventDefault(); wake(); return; }
@@ -1532,6 +1812,7 @@
     if (menuId) {
       if (k === 'Escape') { e.preventDefault(); closeMenu(); }
       else if (k === 'f') actions.menuFav();
+      else if (k === 'r') actions.menuRotate();
       return;
     }
     if (galleryOpen && (k === 'Delete' || k === 'Backspace' || k === 'ContextMenu' || k === 'm')) {

@@ -140,9 +140,14 @@ points to example.com.</sub>
   - Photos not downloaded yet show Immich's own small thumbnail (about 20 KB) as they scroll into
     view, so browsing doesn't download and shrink full-size photos.
 - **Back to the slideshow** by itself after 2 minutes without a touch in the grid or album picker.
-- **Works inside pull-to-refresh hosts.** The grid and album picker scroll the page itself, so an
-  Android app that opens its own menu on a downward swipe at the top of the page (the ImmichFrame app
-  does) only gets that swipe when you really are at the top.
+- **Inside the ImmichFrame Android app** (web view mode): Settings has an **App settings** button
+  that opens the app's own settings through its local remote-control port (53287). The app's
+  pull-down also opens them, but it takes *every* downward swipe, so scrolling the grid back up
+  opened the app's settings: switch on the app's settings lock (`settingsLock`) to turn the pull-down
+  off. Despite the app's warning, the lock only disables the pull-down; App settings, a remote's Up
+  button and `http://<frame>:53287/settings` still work.
+- **Preloads in the background:** every grid thumbnail and album cover is read into memory (up to a
+  cap) while the slideshow runs, so neither view loads as you scroll.
 - **Album picker.** The frame shows its default album, but can switch to any album the owner can see,
   including albums shared with them.
   - The picker groups albums by year, with the frame's own album and its upload QR first.

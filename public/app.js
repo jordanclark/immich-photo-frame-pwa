@@ -20,7 +20,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.8.0';
+  var VERSION = '1.9.0';
   var PHOTO_CACHE = 'frame-photos-v1';
   var COVER_CACHE = 'frame-covers-v1';   // album picker covers: kept across album switches
   var AHEAD = 10;   // photos kept downloaded ahead of the slideshow
@@ -199,7 +199,7 @@
   // Reading a thumbnail back from the Cache API takes ~80 ms on a frame, so a grid of 30 tiles took
   // seconds to fill every time it opened. Thumbnails once read stay in memory as object URLs (capped,
   // least recently used go first), and the grid's first screens are read ahead in the background.
-  var THUMB_MEM_BYTES = 24 * 1024 * 1024, WARM_TILES = 60;
+  var THUMB_MEM_BYTES = 24 * 1024 * 1024, WARM_TILES = 60;   // WARM_TILES: drawn straight away when the grid opens
   var thumbMem = new Map(), thumbMemBytes = 0;
   function memThumb(id) {
     var e = thumbMem.get(id);
@@ -227,23 +227,28 @@
   }
   // The grid's order: newest first.
   function galleryOrder() { return lib.slice().sort(function (a, b) { return (b.date || '').localeCompare(a.date || ''); }); }
-  // Read the grid's first screens into memory while the slideshow runs: saved thumbnails, or Immich's
-  // small ones for photos not downloaded yet. Never decodes or downloads full photos.
+  // In the background, read every grid thumbnail into memory (in grid order, until the memory cap),
+  // then every album cover, so neither the grid nor the album picker has to load as you scroll:
+  // saved thumbnails, or Immich's small ones for photos not downloaded yet. Never decodes or
+  // downloads full photos, and gives way while the grid is loading what's on screen.
   var warming = false;
   async function warmThumbs() {
     if (warming || dead) return;
     warming = true;
     try {
-      var ids = galleryOrder().slice(0, WARM_TILES).map(function (m) { return m.id; });
+      var ids = galleryOrder().map(function (m) { return m.id; });
       for (var i = 0; i < ids.length; i++) {
-        if (galleryOpen || dead) break;                   // the grid loads its own tiles
+        if (dead) return;
+        while (tileActive > 0 && !dead) await sleepMs(150);
+        if (thumbMemBytes > THUMB_MEM_BYTES * 0.9) break;   // full: don't push out what's there
         var id = ids[i];
         if (thumbMem.has(id) || !libById[id]) continue;
         var b = await cachedBlob('thumb', id);
         if (!b && !isCached(id) && online) b = await serverThumb(id);
         if (b && libById[id] && !thumbMem.has(id)) keepThumb(id, b);
-        await sleepMs(40);
+        if (!galleryOpen) await sleepMs(20);
       }
+      await warmCovers();
     } catch (e) { /* best effort */ } finally { warming = false; }
   }
 
@@ -955,6 +960,7 @@
       (online ? '' : ' · offline') + '<br>Viewer ' + VERSION;
     $('#info').innerHTML = info;
     $('#saveAllRow').hidden = !!memCache || !lib.length;
+    $('#hostRow').hidden = !inWebView;
     var left = workLeft();
     $('#saveAllText').textContent = saveAll ? 'Downloading… ' + cachedCount() + ' of ' + lib.length
       : left ? 'Save every photo for offline' : 'Every photo is saved';
@@ -1170,7 +1176,7 @@
     var items = galleryOrder();
     galleryCount();
     if (io) io.disconnect();
-    io = 'IntersectionObserver' in window ? new IntersectionObserver(onTiles, { root: null, rootMargin: '400px 0px' }) : null;
+    io = 'IntersectionObserver' in window ? new IntersectionObserver(onTiles, { root: null, rootMargin: '1200px 0px' }) : null;
     docScroll(true);
     // Only the first screen of tiles is built (and drawn from memory) right away; the rest are
     // added in batches afterwards, so a big album doesn't hold up the first screen.
@@ -1474,7 +1480,7 @@
     if (aio) aio.disconnect();
     aio = 'IntersectionObserver' in window ? new IntersectionObserver(function (es) {
       es.forEach(function (e) { if (e.isIntersecting) { aio.unobserve(e.target); loadCover(e.target); } });
-    }, { root: null, rootMargin: '300px 0px' }) : null;
+    }, { root: null, rootMargin: '2000px 0px' }) : null;
     groups.forEach(function (g) {
       var h = el('h3', 'ayear'); h.textContent = g.title; list.appendChild(h);
       g.items.forEach(function (a) { list.appendChild(albumCard(a, a.id === d.defaultAlbum, a.id === current)); });
@@ -1508,22 +1514,28 @@
     var m = el('div', 'ameta');
     m.textContent = a.count + ' item' + (a.count === 1 ? '' : 's') + (isDefault ? ' · uploads go here' : '') + (isCurrent ? ' · showing' : '');
     b.appendChild(m);
-    if (a.cover) { if (aio) aio.observe(b); else loadCover(b); }
+    if (a.cover) {
+      var u = coverMem[coverKey(a.id, a.cover === true ? '' : a.cover)];
+      if (u) img.src = u;                                 // usually already in memory
+      else if (aio) aio.observe(b); else loadCover(b);
+    }
     return b;
   }
   // Covers are saved on the frame (keyed by album and cover photo, so a new cover is fetched) and
-  // kept in memory once shown.
-  var coverMem = {};
-  function coverKey(id, cover) { return ROOT + 'cache/cover/' + id + '/' + cover; }
-  function coverCache() {
-    if (typeof caches === 'undefined') return Promise.resolve(null);
-    return caches.open(COVER_CACHE).catch(function () { return null; });
+  // kept in memory (up to a cap) once shown or read ahead by warmCovers.
+  var coverMem = {}, coverBytes = 0, COVER_MEM_BYTES = 24 * 1024 * 1024;
+  function keepCover(k, bl) {
+    if (!coverMem[k]) { coverMem[k] = URL.createObjectURL(bl); coverBytes += bl.size || 0; }
+    return coverMem[k];
   }
-  function loadCover(card) {
-    var id = card.getAttribute('data-album'), cover = card.getAttribute('data-cover') || '', img = card.querySelector('img');
-    var k = coverKey(id, cover), mem = coverMem[k], cc = null;
-    if (mem) { img.src = mem; return; }
-    coverCache().then(function (c) {
+  function forgetCover(k) {
+    if (!coverMem[k]) return;
+    URL.revokeObjectURL(coverMem[k]); delete coverMem[k];
+  }
+  // A cover from the frame's storage, or from the server (then saved).
+  function coverBlob(id, cover) {
+    var k = coverKey(id, cover), cc = null;
+    return coverCache().then(function (c) {
       cc = cover ? c : null;                              // an old server gives no cover id: don't save
       return cc ? cc.match(k) : null;
     }).then(function (hit) {
@@ -1531,14 +1543,44 @@
       return api('album/' + id + '/cover').then(function (r) {
         if (!r.ok) return null;
         return r.blob().then(function (bl) {
-          if (cc) cc.put(k, new Response(bl, { headers: { 'content-type': bl.type || 'image/webp' } })).catch(function () {});
+          if (cc) return cc.put(k, new Response(bl, { headers: { 'content-type': bl.type || 'image/webp' } })).then(function () { return bl; }, function () { return bl; });
           return bl;
         });
       });
-    }).then(function (bl) {
+    });
+  }
+  async function warmCovers() {
+    var d = store.get('albumsCache', null);
+    if ((!d || !d.items) && online) {
+      try { d = await (await api('albums')).json(); store.set('albumsCache', d); } catch (e) { return; }
+    }
+    if (!d || !d.items) return;
+    var list = orderedAlbums(d);
+    for (var i = 0; i < list.length; i++) {
+      if (dead || coverBytes > COVER_MEM_BYTES) return;
+      var a = list[i];
+      if (!a.cover || a.cover === true) continue;
+      var k = coverKey(a.id, a.cover);
+      if (coverMem[k]) continue;
+      var bl = null;
+      try { bl = await coverBlob(a.id, a.cover); } catch (e) { if (e && e.offline) return; }
+      if (bl) keepCover(k, bl);
+      if (!albumsOpen) await sleepMs(20);
+    }
+  }
+  function coverKey(id, cover) { return ROOT + 'cache/cover/' + id + '/' + cover; }
+  function coverCache() {
+    if (typeof caches === 'undefined') return Promise.resolve(null);
+    return caches.open(COVER_CACHE).catch(function () { return null; });
+  }
+  function loadCover(card) {
+    var id = card.getAttribute('data-album'), cover = card.getAttribute('data-cover') || '', img = card.querySelector('img');
+    var k = coverKey(id, cover);
+    if (coverMem[k]) { img.src = coverMem[k]; return; }
+    coverBlob(id, cover).then(function (bl) {
       if (!bl) return;
-      if (!coverMem[k]) coverMem[k] = URL.createObjectURL(bl);
-      if (albumsOpen) img.src = coverMem[k];
+      var u = keepCover(k, bl);
+      if (albumsOpen) img.src = u;
     }).catch(function () {});
   }
   // Forget saved covers of albums that are gone or have a new cover.
@@ -1549,7 +1591,7 @@
       if (!c) return;
       return c.keys().then(function (reqs) {
         reqs.forEach(function (r) {
-          if (!want[r.url]) { c.delete(r); if (coverMem[r.url]) { URL.revokeObjectURL(coverMem[r.url]); delete coverMem[r.url]; } }
+          if (!want[r.url]) { c.delete(r); forgetCover(r.url); }
         });
       });
     }).catch(function () {});
@@ -1694,6 +1736,13 @@
       bumpHide();
     },
     sleep: goSleep,
+    // The ImmichFrame Android app answers on port 53287 on the frame itself; /settings opens its
+    // settings screen. Used instead of the app's pull-down, which can be switched off (settingsLock).
+    hostSettings: function () {
+      hideControls();
+      fetch('http://127.0.0.1:53287/settings', { mode: 'no-cors', cache: 'no-store' })
+        .catch(function () { toast('Couldn’t reach the ImmichFrame app'); });
+    },
     settings: function () { var p = $('#settings'); p.hidden = !p.hidden; if (!p.hidden) renderSettings(); bumpHide(); },
     fullscreen: function () { goFullscreen(); hideControls(); },
     closeGallery: function () { closeGallery(); },

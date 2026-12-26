@@ -20,7 +20,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.9.0';
+  var VERSION = '1.9.1';
   var PHOTO_CACHE = 'frame-photos-v1';
   var COVER_CACHE = 'frame-covers-v1';   // album picker covers: kept across album switches
   var AHEAD = 10;   // photos kept downloaded ahead of the slideshow
@@ -1456,9 +1456,9 @@
     store.set('albumsCache', d);
     pruneCovers(d);
     if (!albumsOpen || JSON.stringify(d) === shown) return;
-    var top = window.pageYOffset;
+    // Something changed: redraw, unless the list is being scrolled (then it shows next time).
+    if (shown && window.pageYOffset > 50) return;
     renderAlbums(d);
-    window.scrollTo(0, top);
   }
   function renderAlbums(d) {
     var list = $('#albumList');
@@ -1481,23 +1481,45 @@
     aio = 'IntersectionObserver' in window ? new IntersectionObserver(function (es) {
       es.forEach(function (e) { if (e.isIntersecting) { aio.unobserve(e.target); loadCover(e.target); } });
     }, { root: null, rootMargin: '2000px 0px' }) : null;
+    // Each piece (year heading, album card, upload QR) is made only when it's added. An account can
+    // have hundreds of albums: the first screen is added right away, the rest in batches after it.
+    var parts = [], qr = store.get('qr', '');
     groups.forEach(function (g) {
-      var h = el('h3', 'ayear'); h.textContent = g.title; list.appendChild(h);
-      g.items.forEach(function (a) { list.appendChild(albumCard(a, a.id === d.defaultAlbum, a.id === current)); });
+      parts.push(function () { var h = el('h3', 'ayear'); h.textContent = g.title; return h; });
+      g.items.forEach(function (a) { parts.push(function () { return albumCard(a, a.id === d.defaultAlbum, a.id === current); }); });
       // The upload QR sits next to the frame's own album.
-      var qr = store.get('qr', '');
-      if (g.items === mine && qr) {
+      if (g.items === mine && qr) parts.push(function () {
         // Laid out like an album card: the QR stands in for the cover, the words sit below it.
         var q = el('div', 'aqr');
         var qc = el('div', 'acover'); var qq = el('div', 'qr'); qq.innerHTML = qr; qc.appendChild(qq); q.appendChild(qc);
         var qn = el('div', 'aname'); qn.textContent = 'Add photos'; q.appendChild(qn);
         var qm = el('div', 'ameta'); qm.textContent = 'Scan with a phone to upload to ' + (mine[0] ? mine[0].name : 'this frame'); q.appendChild(qm);
-        list.appendChild(q);
-      }
+        return q;
+      });
     });
-    var cur = list.querySelector('.acard.cur');
-    if (cur) cur.classList.add('kfocus');
+    var token = ++albumsToken;
+    function add(from, to) {
+      var frag = document.createDocumentFragment();
+      for (var i = from; i < to; i++) {
+        var n = parts[i]();
+        if (n.classList.contains('cur')) n.classList.add('kfocus');
+        frag.appendChild(n);
+      }
+      list.appendChild(frag);
+    }
+    var first = Math.min(parts.length, 30);
+    add(0, first);
+    (function more(from) {
+      if (from >= parts.length) return;
+      setTimeout(function () {
+        if (!albumsOpen || token !== albumsToken) return;
+        var to = Math.min(parts.length, from + 80);
+        add(from, to);
+        more(to);
+      }, 50);
+    })(first);
   }
+  var albumsToken = 0;
 
   function albumCard(a, isDefault, isCurrent) {
     if (isDefault && a.name !== defaultName) { defaultName = a.name; store.set('defaultName', defaultName); }

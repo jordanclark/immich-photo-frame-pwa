@@ -70,7 +70,9 @@ The frame is a good place to tidy up a photo library: you see every photo eventu
 
 ### Grid view
 
-Pinch, or tap the grid button, to see the whole album. Tap a photo to jump to it.
+Pinch, or tap the grid button, to see the whole album. Tap a photo to jump to it. Hold a photo (or
+right-click it) for a menu: **Favorite**, **Remove from album** or **Delete photo**. Favorites show a
+small ★ on their tile.
 
 ![The grid view](docs/screenshots/gallery.jpg)
 
@@ -123,6 +125,9 @@ points to example.com.</sub>
   [Immich Public Proxy](https://github.com/alangrainger/immich-public-proxy) upload share, so anyone
   standing at the frame can add photos.
 - **Gallery.** Pinch, or tap the grid button, to browse the whole album. Tap a photo to jump to it.
+  - Hold a photo (or right-click it) for Favorite / Remove from album / Delete photo. The menu is
+    the confirmation, so these act right away (a deleted photo can still be restored from Immich's
+    trash for 30 days). Favorites have a ★ on their tile.
   - Tiles use small thumbnails the browser makes from the downloaded photos.
   - Photos not downloaded yet load as they scroll into view.
 - **Album picker.** The frame shows its default album, but can switch to any album the owner can see,
@@ -132,7 +137,8 @@ points to example.com.</sub>
 - **Keyboard / remote:**
   - ← → previous/next, and space pauses.
   - ↑ opens the gallery and then the album picker, and ↓ goes back.
-  - In those views, ← → move the selection, Enter opens it and Esc closes.
+  - In those views, ← → move the selection, Enter opens it and Esc closes. In the gallery, Delete
+    (or m) opens the menu for the selected photo, and f in the menu favorites it.
   - f favorites, Delete or Backspace opens the remove dialog, r refreshes and s sleeps (any key
     wakes it).
   - g toggles the gallery and a toggles the albums.

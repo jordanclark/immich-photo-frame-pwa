@@ -69,7 +69,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
   display: inline-flex; align-items: center; justify-content: center; margin: 0 0.3vmin; }
 .bar button:active { background: rgba(255,255,255,0.16); }
 #favBtn.faved { color: #f5c542; }
-#favBtn.faved .icon path { fill: currentColor; }
+#favBtn.faved .icon { fill: currentColor; }
 .bar .sep { flex: none; width: 1px; height: 6vmin; background: var(--line); margin: 0 1vmin; }
 .qrcard { position: absolute; top: 3.5vmin; right: 3.5vmin; background: #fff; color: #222; border-radius: 2.2vmin; padding: 2vmin; width: 26vmin; text-align: center; }
 .qr svg { display: block; width: 100%; height: auto; }
@@ -142,3 +142,17 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .aqr .qr svg { display: block; width: 100%; height: 100%; }
 .aqr .ameta { white-space: normal; }
 .btns button { white-space: nowrap; }
+
+/* ---- gallery long-press menu ---- */
+.tile img { pointer-events: none; -webkit-touch-callout: none; }
+.tile .star { position: absolute; right: 1.2vmin; bottom: 1.2vmin; font-size: 3.4vmin; color: #f5c542; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.8)); pointer-events: none; }
+.tile .star { fill: currentColor; }
+.tile.held::before { content: ""; position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 1; box-shadow: inset 0 0 0 0.6vmin #fff; pointer-events: none; }
+#tileMenu { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 32; background: rgba(0,0,0,0.35); }
+.menu { position: absolute; top: 0; left: 0; min-width: 44vmin; padding: 1vmin 0; border-radius: 2vmin; background: rgba(28,28,30,0.97); box-shadow: 0 1vmin 4vmin rgba(0,0,0,0.6); }
+.menu button { display: flex; align-items: center; width: 100%; box-sizing: border-box; padding: 1.8vmin 3vmin; min-height: 48px; font-size: 2.8vmin; text-align: left; white-space: nowrap; }
+.menu button .icon { flex: none; font-size: 3.6vmin; margin-right: 2.2vmin; }
+.menu button:active { background: rgba(255,255,255,0.12); }
+.menu .danger { color: #ff8a80; }
+.menu .faved { color: #f5c542; }
+.menu .faved .icon { fill: currentColor; }

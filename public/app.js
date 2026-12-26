@@ -20,7 +20,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.2.0';
+  var VERSION = '1.3.0';
   var PHOTO_CACHE = 'frame-photos-v1';
   var AHEAD = 10;   // photos kept downloaded ahead of the slideshow
   var MEM_CACHE_BYTES = 80 * 1024 * 1024;   // in-memory photo cache cap when there's no Cache API
@@ -892,13 +892,13 @@
 
   // ---------- favorite ----------
   var favBusy = false;
-  async function toggleFav() {
-    var id = selectedId || (currentSlide && currentSlide.ids[0]);
+  async function toggleFav(forId) {
+    var id = forId || selectedId || (currentSlide && currentSlide.ids[0]);
     var m = id && libById[id];
     if (!m || favBusy) return;
     favBusy = true;
     var want = !m.fav;
-    m.fav = want; updateFavBtn();
+    m.fav = want; updateFavBtn(); markTileFav(id);
     try {
       var r = await api(aq('asset/' + id + '/favorite'), { method: 'PUT', body: { favorite: want } });
       setOnline(true);
@@ -907,11 +907,11 @@
       saveLib();
       toast(want ? '★ Added to favorites' : 'Removed from favorites');
     } catch (e) {
-      m.fav = !want; updateFavBtn();
+      m.fav = !want; updateFavBtn(); markTileFav(id);
       if (e && e.offline) { setOnline(false); toast('Favorites need an internet connection'); }
       else toast((e && e.msg) || 'Couldn’t change the favorite');
     } finally { favBusy = false; }
-    bumpHide();
+    if (controlsOpen) bumpHide();
   }
 
   // ---------- trash ----------
@@ -936,15 +936,17 @@
     if (confirmUrl) { URL.revokeObjectURL(confirmUrl); confirmUrl = null; }
     setPausedForDialog(false);
   }
-  async function doTrash(del) {
-    var id = trashId;
-    closeConfirm();
-    if (!id) return;
+  async function doTrash(del, forId) {
+    var id = forId || trashId;
+    trashId = null;
+    if (!forId) closeConfirm();
+    if (!id || !libById[id]) return;
     pending.push({ id: id, album: albumId, del: !!del }); savePending();
     var showing = currentSlide && currentSlide.ids.indexOf(id) >= 0;
     hist = hist.filter(function (s) { return s.ids.indexOf(id) < 0; });
     hIndex = Math.min(hIndex, hist.length - 1);
     await dropLocal(id);
+    removeTile(id);
     updateEmpty();
     if (showing) { hIndex = hist.length - 1; next(); }
     try {
@@ -1030,6 +1032,7 @@
       var img = el('img'); img.alt = ''; img.decoding = 'async';
       img.onload = function () { img.classList.add('ok'); };
       t.appendChild(img);
+      if (m.fav) tileStar(t, true);
       grid.appendChild(t);
       if (io) io.observe(t); else loadTile(t);
     });
@@ -1038,8 +1041,103 @@
     updateSubbar();
   }
   function galleryCount() {
-    $('#gcount').textContent = lib.length + ' photo' + (lib.length === 1 ? '' : 's') + ' · ' + cachedCount() + ' saved on this frame';
+    $('#gcount').textContent = lib.length + ' photo' + (lib.length === 1 ? '' : 's') + ' · ' + cachedCount() + ' saved on this frame · hold a photo for options';
   }
+  function tileStar(t, on) {
+    var s = t.querySelector('.star');
+    if (on && !s) {
+      s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      s.setAttribute('class', 'icon star');
+      var u = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+      u.setAttribute('href', '#i-star');
+      u.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#i-star');
+      s.appendChild(u);
+      t.appendChild(s);
+    } else if (!on && s) t.removeChild(s);
+  }
+  function markTileFav(id) {
+    var t = galleryOpen && $('#grid .tile[data-id="' + id + '"]');
+    if (t) tileStar(t, !!(libById[id] && libById[id].fav));
+  }
+  // A photo removed or deleted from the gallery's menu: take its tile out.
+  function removeTile(id) {
+    if (!galleryOpen) return;
+    var t = $('#grid .tile[data-id="' + id + '"]');
+    if (!t) return;
+    if (io) io.unobserve(t);
+    var u = galleryUrls[id];
+    if (u && u !== 'loading') URL.revokeObjectURL(u);
+    delete galleryUrls[id];
+    t.parentNode.removeChild(t);
+    galleryCount();
+    if (!lib.length) closeGallery();
+  }
+
+  // ---------- gallery: long-press menu ----------
+  // Hold a tile (or right-click it) for Favorite / Remove from album / Delete photo.
+  var menuId = null, press = null, gridTouch = false, eatClick = false, LONG_PRESS_MS = 500;
+  function openMenu(tile, x, y) {
+    var id = tile.getAttribute('data-id'), m = libById[id];
+    if (!m || !galleryOpen) return;
+    closeMenu();
+    menuId = id;
+    eatClick = gridTouch;                                 // the finger lifting mustn't tap the menu
+    tile.classList.add('held');
+    $('#menuFav').classList.toggle('faved', !!m.fav);
+    $('#menuFavText').textContent = m.fav ? 'Remove from favorites' : 'Favorite';
+    var box = $('#tileMenuBox');
+    $('#tileMenu').hidden = false;
+    var r = tile.getBoundingClientRect();
+    if (typeof x !== 'number') { x = r.left + r.width / 2; y = r.top + r.height / 2; }
+    // Below the finger if it fits, otherwise above it, always on screen.
+    var bw = box.offsetWidth, bh = box.offsetHeight, W = window.innerWidth, H = window.innerHeight, pad = 8;
+    var left = Math.max(pad, Math.min(x - bw / 2, W - bw - pad));
+    var top = y + 16;
+    if (top + bh > H - pad) top = y - bh - 16;
+    top = Math.max(pad, Math.min(top, H - bh - pad));
+    box.style.left = left + 'px'; box.style.top = top + 'px';
+    try { if (navigator.vibrate) navigator.vibrate(15); } catch (e) { /* ignore */ }
+  }
+  function closeMenu() {
+    var held = document.querySelectorAll('#grid .tile.held');
+    for (var i = 0; i < held.length; i++) held[i].classList.remove('held');
+    menuId = null;
+    $('#tileMenu').hidden = true;
+  }
+  function menuAct(f) { return function () { var id = menuId; closeMenu(); if (id) f(id); }; }
+  function cancelPress() { if (press) { clearTimeout(press.timer); press = null; } }
+  (function () {
+    var grid = $('#grid');
+    grid.addEventListener('touchstart', function (e) {
+      cancelPress();
+      gridTouch = true;
+      if (e.touches.length !== 1) return;                 // a pinch closes the gallery instead
+      var tile = e.target.closest ? e.target.closest('.tile') : null;
+      if (!tile) return;
+      var t = e.touches[0];
+      press = { tile: tile, x: t.clientX, y: t.clientY };
+      press.timer = setTimeout(function () { var p = press; press = null; if (p && !menuId) openMenu(p.tile, p.x, p.y); }, LONG_PRESS_MS);
+    }, { passive: true });
+    grid.addEventListener('touchmove', function (e) {
+      if (!press) return;
+      var t = e.touches[0];
+      if (Math.abs(t.clientX - press.x) > 10 || Math.abs(t.clientY - press.y) > 10) cancelPress();   // scrolling
+    }, { passive: true });
+    grid.addEventListener('touchend', function (e) {
+      cancelPress();
+      if (!e.touches.length) gridTouch = false;
+      if (eatClick) { eatClick = false; e.preventDefault(); }   // no click from the long press
+    }, { passive: false });
+    grid.addEventListener('touchcancel', function () { cancelPress(); gridTouch = false; eatClick = false; });
+    // Right-click, and Android's own long-press event (whichever comes first opens the menu).
+    grid.addEventListener('contextmenu', function (e) {
+      e.preventDefault();
+      var tile = e.target.closest ? e.target.closest('.tile') : null;
+      if (!tile || menuId) return;
+      cancelPress();
+      openMenu(tile, e.clientX, e.clientY);
+    });
+  })();
   function onTiles(entries) {
     entries.forEach(function (e) { if (e.isIntersecting) loadTile(e.target); else unloadTile(e.target); });
   }
@@ -1094,6 +1192,7 @@
   var closingGallery = false;
   async function closeGallery(openId) {
     if (!galleryOpen || closingGallery) return;
+    closeMenu();
     closingGallery = true;
     // Draw the picked photo behind the gallery first, so it's already there when the gallery closes.
     if (openId && libById[openId] && !isCached(openId)) {
@@ -1322,6 +1421,9 @@
     settings: function () { var p = $('#settings'); p.hidden = !p.hidden; if (!p.hidden) renderSettings(); bumpHide(); },
     fullscreen: function () { goFullscreen(); hideControls(); },
     closeGallery: function () { closeGallery(); },
+    menuFav: menuAct(function (id) { toggleFav(id); }),
+    menuRemove: menuAct(function (id) { doTrash(false, id); }),
+    menuDelete: menuAct(function (id) { doTrash(true, id); }),
     cancelTrash: closeConfirm,
     doTrash: function () { doTrash(false); },
     doDelete: function () { doTrash(true); },
@@ -1346,6 +1448,7 @@
       return;
     }
     if (t === $('#controls')) { hideControls(); return; }
+    if (t === $('#tileMenu')) { closeMenu(); return; }
     if (controlsOpen && t.closest && t.closest('#controls')) { bumpHide(); return; }
     var tile = t.closest ? t.closest('.tile') : null;
     if (tile) { closeGallery(tile.getAttribute('data-id')); return; }
@@ -1426,6 +1529,17 @@
     var k = e.key && e.key.length === 1 ? e.key.toLowerCase() : e.key;
     if (sleeping) { e.preventDefault(); wake(); return; }
     if (!$('#confirm').hidden) { if (k === 'Escape') { e.preventDefault(); closeConfirm(); } return; }
+    if (menuId) {
+      if (k === 'Escape') { e.preventDefault(); closeMenu(); }
+      else if (k === 'f') actions.menuFav();
+      return;
+    }
+    if (galleryOpen && (k === 'Delete' || k === 'Backspace' || k === 'ContextMenu' || k === 'm')) {
+      e.preventDefault();
+      var kf = document.querySelector('#grid .tile.kfocus');
+      if (kf) openMenu(kf);
+      return;
+    }
     if ((galleryOpen || albumsOpen) && (k === 'ArrowRight' || k === 'ArrowLeft')) {
       e.preventDefault(); moveCursor(k === 'ArrowRight' ? 1 : -1); return;
     }

@@ -26,6 +26,7 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
     <symbol id="i-album" viewBox="0 0 24 24"><path d="M7 4h10M5 7.5h14"/><rect x="3" y="11" width="18" height="10" rx="2"/></symbol>
     <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></symbol>
     <symbol id="i-offline" viewBox="0 0 24 24"><path d="M3 3l18 18M8.5 8.6A4.8 4.8 0 0 0 6.6 9 4.5 4.5 0 0 0 7 18h10.5M20.6 16.3A4 4 0 0 0 17.7 10 6 6 0 0 0 10.4 6"/></symbol>
   </defs>
 </svg>
@@ -102,6 +103,14 @@
     <h2>What should happen to this photo?</h2>
     <p class="sub" id="confirmSub"></p>
     <div class="btns"><button data-act="cancelTrash">Keep it</button><button data-act="doTrash">Remove from album</button><button data-act="doDelete" class="danger">Delete photo</button></div>
+  </div>
+</div>
+
+<div id="tileMenu" hidden>
+  <div class="menu" id="tileMenuBox">
+    <button data-act="menuFav" id="menuFav"><svg class="icon"><use href="#i-star" xlink:href="#i-star"/></svg><span id="menuFavText">Favorite</span></button>
+    <button data-act="menuRemove"><svg class="icon"><use href="#i-minus" xlink:href="#i-minus"/></svg><span>Remove from album</span></button>
+    <button data-act="menuDelete" class="danger"><svg class="icon"><use href="#i-trash" xlink:href="#i-trash"/></svg><span>Delete photo</span></button>
   </div>
 </div>
 

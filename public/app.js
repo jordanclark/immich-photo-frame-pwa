@@ -3,8 +3,9 @@
  * - Every 15 minutes (and on Refresh) it fetches the album's listing (metadata only).
  * - Photos are downloaded progressively: the next AHEAD photos in play order are kept ready in the
  *   Cache API, topped up as the slideshow advances. Everything downloaded stays cached, so over time
- *   the frame builds a full offline copy; with no network it plays whatever it has. "Download all"
- *   (Settings) fetches the rest of the album right away.
+ *   the frame builds a full offline copy; with no network it plays whatever it has. "Save whole
+ *   album" (Settings, on by default) downloads the rest of the album in the background, one photo
+ *   at a time, while the slideshow is showing.
  * - Play order is random (a shuffled bag, so the look-ahead knows what's next) or by date.
  * - Live Photo clips (iPhone clips are HEVC) are only used when the browser can play HEVC; otherwise
  *   the Live Photos setting is switched off automatically.
@@ -20,7 +21,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.9.2';
+  var VERSION = '1.10.0';
   var PHOTO_CACHE = 'frame-photos-v1';
   var COVER_CACHE = 'frame-covers-v1';   // album picker covers: kept across album switches
   var AHEAD = 10;   // photos kept downloaded ahead of the slideshow
@@ -54,7 +55,7 @@
     set: function (k, v) { try { localStorage.setItem('frame.' + k, JSON.stringify(v)); } catch (e) { /* full or blocked */ } }
   };
 
-  var defaults = { live: true, sound: false, collage: true, shuffle: true, interval: 30, endMode: 'repeat', transition: 'kenburns' };
+  var defaults = { live: true, sound: false, collage: true, shuffle: true, interval: 30, endMode: 'repeat', transition: 'kenburns', keepAll: true };
   // How the slideshow moves from one photo to the next (taps and swipes always switch instantly).
   // Only opacity and transform are animated, which the frames' GPU handles smoothly.
   // Ken Burns is a crossfade plus a slow pan and zoom while each photo shows.
@@ -229,8 +230,9 @@
   function galleryOrder() { return lib.slice().sort(function (a, b) { return (b.date || '').localeCompare(a.date || ''); }); }
   // In the background, read every grid thumbnail into memory (in grid order, until the memory cap),
   // then every album cover, so neither the grid nor the album picker has to load as you scroll:
-  // saved thumbnails, or Immich's small ones for photos not downloaded yet. Never decodes or
-  // downloads full photos, and gives way while the grid is loading what's on screen.
+  // saved thumbnails, or Immich's small ones for photos not downloaded yet. Past the memory cap it
+  // still saves the rest of Immich's thumbnails on the frame, so those tiles never wait on the
+  // network. Never decodes or downloads full photos, and gives way while the grid is loading.
   var warming = false;
   async function warmThumbs() {
     if (warming || dead) return;
@@ -240,12 +242,12 @@
       for (var i = 0; i < ids.length; i++) {
         if (dead) return;
         while (tileActive > 0 && !dead) await sleepMs(150);
-        if (thumbMemBytes > THUMB_MEM_BYTES * 0.9) break;   // full: don't push out what's there
+        var full = thumbMemBytes > THUMB_MEM_BYTES * 0.9;   // full: don't push out what's there
         var id = ids[i];
         if (thumbMem.has(id) || !libById[id]) continue;
         var b = await cachedBlob('thumb', id);
-        if (!b && !isCached(id) && online) b = await serverThumb(id);
-        if (b && libById[id] && !thumbMem.has(id)) keepThumb(id, b);
+        if (!b && !isCached(id) && online) b = await serverThumb(id);   // saves it on the frame
+        if (b && !full && libById[id] && !thumbMem.has(id)) keepThumb(id, b);
         if (!galleryOpen) await sleepMs(20);
       }
       await warmCovers();
@@ -329,7 +331,6 @@
         // Out of storage: not this photo's fault. Stop downloading until the next sync.
         if (!storageFull) toast('This frame’s storage is full · can’t save more photos');
         storageFull = true;
-        if (saveAll) setSaveAll(false);
       } else {
         // Refused by the server (not a network problem): skip it until the next sync retries it.
         console.warn('download', id, e);
@@ -358,11 +359,10 @@
   }
   var storageFull = false;
 
-  // "Download all": once the look-ahead is ready, keep downloading the rest of the album. Saved, so
-  // it carries on after a reload; it turns itself off when everything is in (or on an album switch).
-  var saveAll = store.get('saveAll', false) && !memCache;
-  function setSaveAll(v) { saveAll = v; store.set('saveAll', v); refreshCounts(); }
-  function workLeft() { var n = 0; for (var i = 0; i < lib.length; i++) if (needsWork(lib[i].id)) n++; return n; }
+  // "Save whole album" (a setting, on by default): once the look-ahead is ready, keep downloading
+  // the rest of the album in the background. Not without the Cache API (memory can't hold an album).
+  function saveAllOn() { return !!settings.keepAll && !memCache; }
+  var lastShown = 0;   // when the last slide started showing (background downloads skip transitions)
 
   // A photo finished downloading: update the counts on whatever is open.
   function onCached(id) {
@@ -377,8 +377,8 @@
     if (!$('#settings').hidden) renderSettings();
   }
 
-  // Keep the next AHEAD photos in play order downloaded, one at a time (then the rest, with
-  // "Download all"; the look-ahead is checked again before every download, so it always comes first).
+  // Keep the next AHEAD photos in play order downloaded, one at a time (then the rest, with "Save
+  // whole album"; the look-ahead is checked again before every download, so it always comes first).
   var prefetching = false;
   async function prefetch() {
     if (prefetching || !key || dead) return;
@@ -387,8 +387,17 @@
       for (;;) {
         if (storageFull) break;
         var todo = upcoming(AHEAD).filter(needsWork);
-        // An app update waits for downloads to stop; "Download all" picks up again after the reload.
-        if (!todo.length && saveAll && !updatePending) todo = lib.filter(function (m) { return needsWork(m.id); }).map(function (m) { return m.id; });
+        // The rest of the album, in grid order (newest first). An app update waits for downloads to
+        // stop; this picks up again after the reload.
+        if (!todo.length && saveAllOn() && !updatePending) {
+          todo = galleryOrder().filter(function (m) { return needsWork(m.id); }).map(function (m) { return m.id; });
+          if (!todo.length) break;
+          // Low priority: not while the grid, album picker or controls are open, not before the grid
+          // thumbnails are in, and not during a transition (decoding a full photo can make it stutter).
+          if (galleryOpen || albumsOpen || controlsOpen || warming || Date.now() - lastShown < FADE_MS + 400) { await sleepMs(1000); continue; }
+          await sleepMs(300);
+          if (dead || !libById[todo[0]] || !needsWork(todo[0])) continue;
+        }
         if (!todo.length) break;
         if (!currentSlide && !cachedCount()) status('Loading photos…');
         var ok = await ensureCached(todo[0]);
@@ -398,10 +407,7 @@
       }
     } finally {
       prefetching = false;
-      if (saveAll && lib.length && !workLeft()) {
-        setSaveAll(false);
-        toast('All ' + cachedCount() + ' photos are saved on this frame');
-      }
+      refreshCounts();
       if (currentSlide || cachedCount() || online) status('');
       else status('Waiting for the internet…');
     }
@@ -769,6 +775,7 @@
     if (token !== showToken) { disposeSlide(node); return; }
     if (!node) { if (cachedCount()) timer = setTimeout(function () { next(); }, 300); else stalled = true; updateEmpty(); return; }
     stalled = false;
+    lastShown = Date.now();
     sl = { ids: node._ids };
     var old = currentEl;
     // The very first photo (and one picked by hand) just fades in; the old photo leaves the same way
@@ -961,12 +968,9 @@
     $('#info').innerHTML = info;
     $('#saveAllRow').hidden = !!memCache || !lib.length;
     $('#hostRow').hidden = !inWebView;
-    var left = workLeft();
-    $('#saveAllText').textContent = saveAll ? 'Downloading… ' + cachedCount() + ' of ' + lib.length
-      : left ? 'Save every photo for offline' : 'Every photo is saved';
-    var sb = $('#saveAllBtn');
-    sb.textContent = saveAll ? 'Stop' : 'Download all';
-    sb.disabled = !saveAll && !left;
+    var saved = cachedCount();
+    $('#saveAllText').textContent = 'Save whole album · ' + (saved >= lib.length ? 'all ' + lib.length + ' saved'
+      : saved + ' of ' + lib.length + (saveAllOn() ? (storageFull ? ' · storage full' : online ? ' · downloading' : ' · offline') : ''));
     if (navigator.storage && navigator.storage.estimate) {
       navigator.storage.estimate().then(function (e) {
         if (e && e.usage) $('#info').innerHTML = info + ' · ' + Math.round(e.usage / 1048576) + ' MB used';
@@ -980,6 +984,7 @@
     saveSettings();
     renderSettings();
     if (k === 'live') { if (settings.live) setTimeout(prefetch, 0); else sync(false); }
+    if (k === 'keepAll' && settings.keepAll) { storageFull = false; setTimeout(prefetch, 0); }
     if (k === 'collage') { hist = hist.slice(0, hIndex + 1); }
     if (k === 'shuffle') {
       // Start the new order now (date order from the oldest photo), and download what's next in it.
@@ -1651,7 +1656,6 @@
     lib = []; reindex(); saveLib(); store.set('libAlbum', id);
     bag = []; hist = []; hIndex = -1;
     store.set('orderPos', '');
-    if (saveAll) setSaveAll(false);
     stalled = true;                                       // show the new album's first photo as soon as it's in
     resetRound();
     lastSync = 0; store.set('lastSync', 0);
@@ -1748,15 +1752,6 @@
     albums: function () { if (albumsOpen) closeAlbums(); else { if (galleryOpen) closeGallery(); openAlbums(); } },
     closeAlbums: closeAlbums,
     refresh: function () { sync(true); bumpHide(); },
-    saveAll: function () {
-      setSaveAll(!saveAll);
-      if (saveAll) {
-        storageFull = false;
-        toast(online ? 'Downloading all ' + lib.length + ' photos…' : 'Will download when the frame is back online');
-        setTimeout(prefetch, 0);
-      }
-      bumpHide();
-    },
     sleep: goSleep,
     // The ImmichFrame Android app answers on port 53287 on the frame itself; /settings opens its
     // settings screen. Used instead of the app's pull-down, which can be switched off (settingsLock).

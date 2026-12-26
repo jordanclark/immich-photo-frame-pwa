@@ -89,7 +89,8 @@ Settings cover:
 - random order, or by date (oldest first);
 - how long each photo shows;
 - what happens when the album ends: repeat it, go to the next album, or pick a random one;
-- **Download all**, which saves the whole album on the frame now instead of a few photos at a time.
+- **Save whole album** (on by default), which downloads every photo of the album in the background
+  so the frame works offline; switch it off to keep only the next few photos.
 
 <sub>The screenshots come from a demo server. The photos are stock photos from Unsplash
 ([credits](docs/screenshots/CREDITS.md)); the captions and albums are made up; and the QR code
@@ -101,8 +102,10 @@ points to example.com.</sub>
   itself available offline.
   - It keeps the next 10 photos in play order downloaded and tops up as it plays. The play order is
     worked out ahead of time (random or by date), so the look-ahead knows what's coming.
-  - **Download all** (Settings) fetches the rest of the album in the background, after the look-ahead.
-    It carries on after a reload and stops by itself when everything is saved.
+  - **Save whole album** (Settings, on by default) downloads the rest of the album in the
+    background, newest first, after the look-ahead. It's low priority: one photo at a time, only
+    while the slideshow is showing (not with the grid, album picker or controls open), after the grid
+    thumbnails are in, and never during a transition. It carries on after a reload.
   - Startup only needs the first photo.
 - **Listing sync every 15 minutes**, plus a Refresh button.
   - New uploads move to the front of the queue.
@@ -146,8 +149,9 @@ points to example.com.</sub>
   opened the app's settings: switch on the app's settings lock (`settingsLock`) to turn the pull-down
   off. Despite the app's warning, the lock only disables the pull-down; App settings, a remote's Up
   button and `http://<frame>:53287/settings` still work.
-- **Preloads in the background:** every grid thumbnail and album cover is read into memory (up to a
-  cap) while the slideshow runs, so neither view loads as you scroll.
+- **Preloads in the background:** every grid thumbnail and album cover is read into memory (up to
+  100 MB of thumbnails, about 5,000) while the slideshow runs, so neither view loads as you scroll.
+  Past that, the rest of the thumbnails are still saved on the frame.
 - **Album picker.** The frame shows its default album, but can switch to any album the owner can see,
   including albums shared with them.
   - The picker groups albums by year, with the frame's own album and its upload QR first.

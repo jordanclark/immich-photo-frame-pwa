@@ -20,7 +20,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.9.1';
+  var VERSION = '1.9.2';
   var PHOTO_CACHE = 'frame-photos-v1';
   var COVER_CACHE = 'frame-covers-v1';   // album picker covers: kept across album switches
   var AHEAD = 10;   // photos kept downloaded ahead of the slideshow
@@ -199,7 +199,7 @@
   // Reading a thumbnail back from the Cache API takes ~80 ms on a frame, so a grid of 30 tiles took
   // seconds to fill every time it opened. Thumbnails once read stay in memory as object URLs (capped,
   // least recently used go first), and the grid's first screens are read ahead in the background.
-  var THUMB_MEM_BYTES = 24 * 1024 * 1024, WARM_TILES = 60;   // WARM_TILES: drawn straight away when the grid opens
+  var THUMB_MEM_BYTES = 100 * 1024 * 1024, WARM_TILES = 60;   // ~5000 Immich thumbnails; the frames have 2 GB. WARM_TILES: drawn straight away when the grid opens
   var thumbMem = new Map(), thumbMemBytes = 0;
   function memThumb(id) {
     var e = thumbMem.get(id);
